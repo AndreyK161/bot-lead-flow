@@ -53,6 +53,7 @@ export interface DialerPayload {
   session: DialerSession;
   summary: { total: number; completed: number; answered: number; failed: number; remaining: number };
   current: DialerItem | null; items: DialerItem[];
+  comments?: Array<{ item_id: number; body: string; status: string; last_error: string }>;
 }
 export interface TelegramApp {
   initData: string; colorScheme: 'light' | 'dark'; ready(): void; expand(): void;

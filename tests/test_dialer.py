@@ -376,5 +376,157 @@ class DialerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status, 404)
 
 
+
+    async def create_workplace(self, *, auto=False, leads=None):
+        rows = leads if leads is not None else [{"ID": "42", "TITLE": "Test lead", "NAME": "Анна",
+            "ASSIGNED_BY_ID": "110", "STATUS_SEMANTIC_ID": "P", "STATUS_ID": "NEW",
+            "PHONE": [{"VALUE": "+79991234567"}]}]
+        client = AsyncMock()
+        client.get_leads_by_ids.return_value = rows
+        client.get_lead.return_value = rows[0] if rows else {}
+        client.get_lead_statuses.return_value = [{"STATUS_ID": "NEW", "NAME": "Не обработан"}]
+        client.get_contacts_full_by_ids.return_value = []
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client):
+            value = await dialer.create_session(telegram_id=100, bitrix_user_id="110", manager_name="AndreyK",
+                entity_type="lead", date_from=date(2026, 12, 1), date_to=date(2026, 12, 1),
+                category_id=None, stage_ids=[], auto_advance=auto,
+                lead_ids=[str(row["ID"]) for row in rows] or ["42"])
+        return value, client
+
+    async def test_workplace_rejects_foreign_closed_missing_and_invalid_phone(self):
+        for fields in ({"ASSIGNED_BY_ID": "999"}, {"STATUS_SEMANTIC_ID": "S"}, {"PHONE": []}):
+            row = {"ID": "42", "ASSIGNED_BY_ID": "110", "STATUS_SEMANTIC_ID": "P", "PHONE": [{"VALUE": "+79991234567"}], **fields}
+            with self.assertRaises(dialer.DialerError):
+                await self.create_workplace(leads=[row])
+        with self.assertRaises(dialer.DialerError):
+            await self.create_workplace(leads=[])
+        self.assertEqual(store.rows("SELECT id FROM dialer_sessions"), [])
+
+    async def test_workplace_rechecks_owner_and_phone_before_starting(self):
+        queue, client = await self.create_workplace()
+        for fields in ({"ASSIGNED_BY_ID": "999"}, {"STATUS_SEMANTIC_ID": "S"}, {"PHONE": [{"VALUE": "+79990000001"}]}):
+            client.get_lead.return_value = {"ASSIGNED_BY_ID": "110", "STATUS_SEMANTIC_ID": "P", "PHONE": [{"VALUE": "+79991234567"}], **fields}
+            with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock()) as make:
+                with self.assertRaises(dialer.DialerError):
+                    await dialer.start_next(queue["session"]["id"], 100)
+                make.assert_not_awaited()
+        self.assertEqual(store.rows("SELECT id FROM dialer_call_attempts"), [])
+
+    async def test_workplace_note_saved_atomically_and_crm_retry_is_durable(self):
+        queue, client = await self.create_workplace()
+        session_id = queue["session"]["id"]
+        client.add_crm_timeline_comment.side_effect = RuntimeError("network failure")
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock(return_value="WORK-CALL")):
+            started = await dialer.start_next(session_id, 100)
+            await dialer.process_callback({"cmd": "history", "callid": "WORK-CALL", "status": "Success"})
+            saved = await dialer.resolve(session_id, started["current"]["id"], "answered", 100, note="Клиент просит перезвонить завтра")
+            await dialer.deliver_pending_comments()
+        self.assertEqual(saved["session"]["status"], "completed")
+        self.assertEqual(saved["comments"][0]["status"], "pending")
+        self.assertIn("(AndreyK)", saved["comments"][0]["body"])
+        self.assertIn("Клиент просит перезвонить завтра", saved["comments"][0]["body"])
+        self.assertEqual(len(store.rows("SELECT * FROM dialer_comment_outbox")), 1)
+        with self.assertRaises(dialer.DialerError):
+            await dialer.resolve(session_id, started["current"]["id"], "answered", 100, note="duplicate")
+        client.add_crm_timeline_comment.reset_mock(side_effect=True)
+        store.execute("UPDATE dialer_comment_outbox SET next_attempt=0")
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client):
+            await asyncio.gather(dialer.deliver_pending_comments(), dialer.deliver_pending_comments())
+            await dialer.deliver_pending_comments()
+        client.add_crm_timeline_comment.assert_awaited_once()
+        self.assertEqual(dialer.session_payload(session_id, 100)["comments"][0]["status"], "sent")
+
+    async def test_workplace_missed_comment_and_last_item_complete_without_auto(self):
+        queue, client = await self.create_workplace()
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock(return_value="WORK-MISSED")):
+            await dialer.start_next(queue["session"]["id"], 100)
+            await dialer.process_callback({"cmd": "history", "callid": "WORK-MISSED", "status": "missed"})
+            await dialer.process_callback({"cmd": "history", "callid": "WORK-MISSED", "status": "missed"})
+        value = dialer.current_session(100)
+        self.assertEqual(value["session"]["status"], "completed")
+        self.assertIn("недозвон", value["comments"][0]["body"])
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client):
+            await dialer.deliver_pending_comments()
+        client.add_crm_timeline_comment.assert_awaited_once()
+
+    async def test_workplace_auto_setting_is_owned_and_blocks_background_start(self):
+        queue, client = await self.create_workplace(auto=True)
+        session_id = queue["session"]["id"]
+        with self.assertRaises(dialer.DialerError):
+            dialer.set_auto_advance(session_id, 999, False)
+        value = dialer.set_auto_advance(session_id, 100, False)
+        self.assertFalse(value["session"]["auto_advance"])
+        with patch("apps.bot.backend.dialer.make_call", AsyncMock()) as make:
+            value = await dialer.start_next(session_id)
+        make.assert_not_awaited()
+        self.assertEqual(value["current"]["status"], "pending")
+        dialer.cancel(session_id, 100)
+        with self.assertRaises(dialer.DialerError):
+            dialer.set_auto_advance(session_id, 100, True)
+
+    async def test_workplace_skip_last_completes_and_can_start_another_queue(self):
+        queue, _ = await self.create_workplace()
+        saved = await dialer.resolve(queue["session"]["id"], queue["current"]["id"], "skipped", 100)
+        self.assertEqual(saved["session"]["status"], "completed")
+        self.assertEqual(saved["comments"], [])
+        new, _ = await self.create_workplace()
+        self.assertEqual(new["session"]["status"], "active")
+
+
+    async def test_workplace_note_is_preserved_when_resuming_a_legacy_queue(self):
+        queue = await self.create_queue()
+        session_id = queue["session"]["id"]
+        with patch("apps.bot.backend.dialer.make_call", AsyncMock(return_value="LEGACY-CALL")):
+            await dialer.start_next(session_id, 100)
+        await dialer.process_callback({"cmd": "history", "callid": "LEGACY-CALL", "status": "Success"})
+        saved = await dialer.resolve(session_id, queue["current"]["id"], "answered", 100, note="Заметка из нового интерфейса")
+        self.assertIn("Заметка из нового интерфейса", saved["comments"][0]["body"])
+        self.assertEqual(saved["comments"][0]["status"], "pending")
+
+    async def test_workplace_retry_matches_the_current_item_not_another_pending_client(self):
+        rows = [{"ID": str(id), "ASSIGNED_BY_ID": "110", "STATUS_SEMANTIC_ID": "P", "PHONE": [{"VALUE": "+79991234567"}]} for id in (42,43)]
+        queue, client = await self.create_workplace(leads=rows)
+        store.execute("UPDATE dialer_queue_items SET status='error' WHERE id=?", (queue["current"]["id"],))
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock(return_value="RETRY-CALL")):
+            started = await dialer.start_next(queue["session"]["id"], 100)
+        self.assertEqual(started["current"]["entity_id"], "42")
+        self.assertEqual(started["current"]["status"], "calling")
+
+
+    async def create_workplace_deal(self, **overrides):
+        row = {"ID": "77", "TITLE": "Продажа", "ASSIGNED_BY_ID": "110", "CATEGORY_ID": "0",
+               "STAGE_ID": "NEW", "STAGE_SEMANTIC_ID": "P", "CONTACT_ID": "9", **overrides}
+        client = AsyncMock()
+        client.get_deals_by_ids.return_value = [row]
+        client.get_deal.return_value = row
+        client.get_deal_stages.return_value = [{"STATUS_ID": "NEW", "NAME": "Приоритет"}]
+        client.get_contacts_full_by_ids.return_value = [{"ID": "9", "NAME": "Иван", "PHONE": [{"VALUE": "+79991234567"}]}]
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client):
+            value = await dialer.create_session(telegram_id=100, bitrix_user_id="110", manager_name="AndreyK", entity_type="deal",
+                date_from=date(2026, 12, 2), date_to=date(2026, 12, 2), category_id="0", stage_ids=[], auto_advance=False, entity_ids=["77"])
+        return value, client
+
+    async def test_workplace_deal_comment_is_delivered_to_deal_not_lead(self):
+        queue, client = await self.create_workplace_deal()
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock(return_value="DEAL-CALL")):
+            await dialer.start_next(queue["session"]["id"], 100)
+            await dialer.process_callback({"cmd": "history", "callid": "DEAL-CALL", "status": "Success"})
+            await dialer.resolve(queue["session"]["id"], queue["current"]["id"], "answered", 100, note="Обсудили договор")
+            await dialer.deliver_pending_comments()
+        self.assertEqual(client.add_crm_timeline_comment.call_args.args[0:2], ("deal", "77"))
+        self.assertIn("Обсудили договор", client.add_crm_timeline_comment.call_args.args[2])
+
+    async def test_workplace_deal_rejects_foreign_closed_and_other_category(self):
+        for fields in ({"ASSIGNED_BY_ID": "999"}, {"CATEGORY_ID": "2"}, {"STAGE_SEMANTIC_ID": "S"}):
+            with self.assertRaises(dialer.DialerError):
+                await self.create_workplace_deal(**fields)
+        queue, client = await self.create_workplace_deal()
+        client.get_deal.return_value["CATEGORY_ID"] = "2"
+        with patch("apps.bot.backend.dialer.BitrixClient", return_value=client), patch("apps.bot.backend.dialer.make_call", AsyncMock()) as make:
+            with self.assertRaises(dialer.DialerError):
+                await dialer.start_next(queue["session"]["id"], 100)
+            make.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

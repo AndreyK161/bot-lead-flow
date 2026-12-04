@@ -204,6 +204,20 @@ def _schema(*, postgres: bool) -> str:
         );
         CREATE INDEX IF NOT EXISTS idx_dialer_events_call
             ON dialer_call_events(call_id,occurred_at);
+        CREATE TABLE IF NOT EXISTS dialer_workplace_sessions (
+            session_id TEXT PRIMARY KEY REFERENCES dialer_sessions(id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS dialer_comment_outbox (
+            event_key TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES dialer_sessions(id) ON DELETE CASCADE,
+            item_id BIGINT NOT NULL REFERENCES dialer_queue_items(id) ON DELETE CASCADE,
+            entity_id TEXT NOT NULL, body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt BIGINT NOT NULL DEFAULT 0, leased_until BIGINT NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_dialer_comments_pending
+            ON dialer_comment_outbox(status,next_attempt);
         CREATE TABLE IF NOT EXISTS dialer_pending_callbacks (
             event_key TEXT PRIMARY KEY, call_id TEXT NOT NULL,
             payload TEXT NOT NULL, received_at BIGINT NOT NULL

@@ -85,13 +85,14 @@ export const api: Client = async <T,>(path: string, method = 'GET', data?: unkno
   else if (telegramWebToken) headers.Authorization = `tgweb ${telegramWebToken}`;
   else if (webToken) headers.Authorization = `Bearer ${webToken}`;
   const controller = new AbortController();
-  const timeoutMessage = 'Сервер не ответил за 15 секунд. ' + (method === 'GET' ? 'Повторите загрузку.' : 'Изменение могло сохраниться. Сначала обновите данные перед повторной отправкой.');
+  const requestTimeout = path.startsWith('/outreach/distributions') ? 55000 : REQUEST_TIMEOUT_MS;
+  const timeoutMessage = `Сервер не ответил за ${requestTimeout / 1000} секунд. ` + (method === 'GET' ? 'Повторите загрузку.' : 'Изменение могло сохраниться. Сначала обновите данные перед повторной отправкой.');
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
       reject(new Error(timeoutMessage));
-    }, REQUEST_TIMEOUT_MS);
+    }, requestTimeout);
   });
   try {
     return await Promise.race([timeout, (async () => {

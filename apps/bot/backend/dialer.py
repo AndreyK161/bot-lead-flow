@@ -131,8 +131,15 @@ async def filters() -> dict:
 async def create_session(
     *, telegram_id: int, bitrix_user_id: str, manager_name: str,
     entity_type: str, date_from: date, date_to: date,
-    category_id: str | None, stage_ids: list[str], auto_advance: bool,
+    category_id: str | None, stage_ids: list[str], auto_advance: bool, lead_ids: list[str] | None = None, entity_ids: list[str] | None = None,
 ) -> dict:
+    if entity_ids is not None and not 1 <= len(entity_ids) <= 100:
+        raise DialerError("Выберите от 1 до 100 клиентов.")
+    if entity_ids is not None and entity_type == "lead":
+        lead_ids = entity_ids
+    workplace = lead_ids is not None or entity_ids is not None
+    if lead_ids is not None and (entity_type != "lead" or not 1 <= len(lead_ids) <= 100):
+        raise DialerError("Выберите от 1 до 100 лидов.")
     if entity_type not in {"lead", "deal"}:
         raise DialerError("Выберите лиды или сделки.")
     if date_from > date_to or (date_to - date_from).days > 366:
@@ -150,13 +157,33 @@ async def create_session(
     end = datetime.combine(date_to + timedelta(days=1), time.min, zone).isoformat()
     client = BitrixClient()
     if entity_type == "lead":
-        raw_items = await client.get_dialer_leads(bitrix_user_id, start, end, stage_ids)
+        if lead_ids is None:
+            raw_items = await client.get_dialer_leads(bitrix_user_id, start, end, stage_ids)
+        else:
+            requested = list(dict.fromkeys(str(value) for value in lead_ids))
+            rows = await client.get_leads_by_ids(requested)
+            by_id = {str(row["ID"]): row for row in rows}
+            if any(value not in by_id or str(by_id[value].get("ASSIGNED_BY_ID")) != bitrix_user_id
+                   or by_id[value].get("STATUS_SEMANTIC_ID") != "P" for value in requested):
+                raise DialerError("Один из лидов уже закрыт, недоступен или передан другому менеджеру. Обновите список.", 409)
+            raw_items = [by_id[value] for value in requested]
         stage_values = await client.get_lead_statuses()
     else:
         category_id = str(category_id or "0")
-        if category_id not in {"0", "2"}:
+        if entity_ids is None and category_id not in {"0", "2"}:
             raise DialerError("Для обзвона доступны категории сделок 0 и 2.")
-        raw_items = await client.get_dialer_deals(bitrix_user_id, category_id, start, end, stage_ids)
+        if entity_ids is None:
+            raw_items = await client.get_dialer_deals(bitrix_user_id, category_id, start, end, stage_ids)
+        else:
+            requested = list(dict.fromkeys(str(value) for value in entity_ids))
+            rows = await client.get_deals_by_ids(requested, select=["ID", "TITLE", "CATEGORY_ID", "STAGE_ID",
+                "STAGE_SEMANTIC_ID", "ASSIGNED_BY_ID", "CONTACT_ID", "SOURCE_ID"])
+            by_id = {str(row["ID"]): row for row in rows}
+            if any(value not in by_id or str(by_id[value].get("ASSIGNED_BY_ID")) != bitrix_user_id
+                   or str(by_id[value].get("CATEGORY_ID")) != category_id
+                   or by_id[value].get("STAGE_SEMANTIC_ID") != "P" for value in requested):
+                raise DialerError("Одна из сделок закрыта, недоступна, передана другому менеджеру или находится в другой воронке.", 409)
+            raw_items = [by_id[value] for value in requested]
         stage_values = await client.get_deal_stages(category_id)
     stage_names = {
         str(value.get("STATUS_ID") or ""): str(value.get("NAME") or "")
@@ -187,6 +214,8 @@ async def create_session(
             "source_name": str(item.get("SOURCE_ID") or ""),
             "bitrix_url": f"https://{portal}/crm/{entity_type}/details/{entity_id}/",
         })
+    if workplace and len(prepared) != len(raw_items):
+        raise DialerError("У одного из выбранных клиентов нет корректного номера телефона.", 409)
     session_id = str(uuid.uuid4())
     with store.db() as conn:
         # A write to this actor's guard row serializes creators across workers
@@ -213,6 +242,8 @@ async def create_session(
                 json.dumps(stage_ids, ensure_ascii=False), int(auto_advance),
             ),
         )
+        if workplace:
+            conn.execute("INSERT INTO dialer_workplace_sessions(session_id) VALUES (?)", (session_id,))
         for position, item in enumerate(prepared, 1):
             conn.execute(
                 """INSERT INTO dialer_queue_items(
@@ -260,7 +291,9 @@ def session_payload(session_id: str, telegram_id: int | None = None) -> dict:
     current = next((item for item in items if item["status"] in ACTIVE_ITEM_STATUSES), None)
     if current is None:
         current = next((item for item in items if item["status"] in {"pending", "error"}), None)
-    return {"session": session, "summary": _summary(items), "current": current, "items": items}
+    comments = store.rows("SELECT item_id,body,status,last_error FROM dialer_comment_outbox WHERE session_id=?", (session_id,))
+    return {"session": session, "summary": _summary(items), "current": current, "items": items,
+            "comments": comments}
 
 
 def current_session(telegram_id: int) -> dict | None:
@@ -275,6 +308,8 @@ def current_session(telegram_id: int) -> dict | None:
 
 async def start_next(session_id: str, telegram_id: int | None = None) -> dict:
     session = _owned_session(session_id, telegram_id)
+    if telegram_id is None and not int(session["auto_advance"]):
+        return session_payload(session_id)
     if session["status"] in {"completed", "cancelled"}:
         raise DialerError("Очередь уже завершена.", 409)
     active = store.rows(
@@ -287,7 +322,7 @@ async def start_next(session_id: str, telegram_id: int | None = None) -> dict:
         return session_payload(session_id, telegram_id)
     candidates = store.rows(
         """SELECT * FROM dialer_queue_items WHERE session_id=? AND status IN ('pending','error')
-           ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,position LIMIT 1""",
+           ORDER BY position,id LIMIT 1""",
         (session_id,),
     )
     if not candidates:
@@ -297,6 +332,21 @@ async def start_next(session_id: str, telegram_id: int | None = None) -> dict:
         )
         return session_payload(session_id, telegram_id)
     item = candidates[0]
+    if store.rows("SELECT session_id FROM dialer_workplace_sessions WHERE session_id=?", (session_id,)):
+        try:
+            lead = await (BitrixClient().get_lead(item["entity_id"]) if item["entity_type"] == "lead" else BitrixClient().get_deal(item["entity_id"]))
+        except Exception:
+            raise DialerError("Не удалось проверить актуальность клиента в Битриксе. Звонок не запущен.", 503) from None
+        semantic = "STATUS_SEMANTIC_ID" if item["entity_type"] == "lead" else "STAGE_SEMANTIC_ID"
+        if (str(lead.get("ASSIGNED_BY_ID")) != str(session["bitrix_user_id"]) or lead.get(semantic) != "P"
+                or (item["entity_type"] == "deal" and str(lead.get("CATEGORY_ID")) != str(session["category_id"]))):
+            raise DialerError("Клиент уже закрыт, передан другому менеджеру или находится в другой воронке. Пропустите его в очереди.", 409)
+        phone = _first_phone(lead)
+        if not phone and lead.get("CONTACT_ID") and str(lead["CONTACT_ID"]) != "0":
+            contacts = await BitrixClient().get_contacts_full_by_ids([str(lead["CONTACT_ID"])])
+            phone = _first_phone(contacts[0]) if contacts else ""
+        if phone != item["phone"]:
+            raise DialerError("Номер клиента изменился. Пересоздайте очередь с актуальными данными.", 409)
     with store.db() as conn:
         cursor = conn.execute(
             """UPDATE dialer_queue_items SET status='starting',updated_at=CURRENT_TIMESTAMP
@@ -361,9 +411,12 @@ async def _comment(item: dict, manager_name: str, result: str) -> None:
 
 
 async def resolve(
-    session_id: str, item_id: int, result: str, telegram_id: int,
+    session_id: str, item_id: int, result: str, telegram_id: int, note: str = "",
 ) -> dict:
     session = _owned_session(session_id, telegram_id)
+    note = note.strip()
+    if len(note) > 4000:
+        raise DialerError("Комментарий не должен превышать 4000 символов.")
     if session["status"] in {"completed", "cancelled"}:
         raise DialerError("Очередь уже завершена.", 409)
     allowed = {"answered", "failed", "voicemail", "skipped", "postponed", "retry"}
@@ -417,18 +470,16 @@ async def resolve(
         )
         if changed.rowcount != 1:
             raise DialerError("Очередь уже завершена.", 409)
-    await _comment(item, str(session["manager_name"]), stored_result)
+        if note:
+            # Preserve a note entered while resuming a queue from the old UI.
+            conn.execute("INSERT INTO dialer_workplace_sessions(session_id) VALUES (?) ON CONFLICT(session_id) DO NOTHING", (session_id,))
+        workplace = _queue_workplace_comment(conn, session_id, item_id, stored_result, note)
+    if not workplace:
+        await _comment(item, str(session["manager_name"]), stored_result)
+    session = _owned_session(session_id, telegram_id)
     if result != "answered" and int(session["auto_advance"]):
         return await start_next(session_id, telegram_id)
-    if result == "answered":
-        store.execute(
-            """UPDATE dialer_sessions SET status='completed',updated_at=CURRENT_TIMESTAMP
-               WHERE id=? AND status IN ('active','paused') AND NOT EXISTS (
-                   SELECT 1 FROM dialer_queue_items WHERE session_id=?
-                   AND status IN ('pending','error','starting','calling','connected','awaiting_confirmation')
-               )""",
-            (session_id, session_id),
-        )
+    _complete_if_exhausted(session_id)
     return session_payload(session_id, telegram_id)
 
 
@@ -509,15 +560,18 @@ async def _apply_callback(data: dict) -> bool:
             "UPDATE dialer_sessions SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('active','paused')",
             ("paused" if result == "awaiting_confirmation" else "active", attempt["session_id"]),
         )
+        workplace = _queue_workplace_comment(conn, str(attempt["session_id"]), int(attempt["item_id"]), result, "")
     if result != "awaiting_confirmation":
         item = store.rows("SELECT * FROM dialer_queue_items WHERE id=?", (attempt["item_id"],))[0]
         session = _owned_session(str(attempt["session_id"]))
-        await _comment(item, str(session["manager_name"]), result)
+        if not workplace:
+            await _comment(item, str(session["manager_name"]), result)
         if int(session["auto_advance"]) and session["status"] in {"active", "paused"}:
             try:
                 await start_next(str(attempt["session_id"]))
             except DialerError:
                 logger.exception("Dialer automatic next call failed session=%s", attempt["session_id"])
+        _complete_if_exhausted(str(attempt["session_id"]))
     return True
 
 
@@ -588,6 +642,66 @@ async def callback_recovery_loop() -> None:
     while True:
         try:
             await replay_pending_callbacks()
+            await deliver_pending_comments()
         except Exception:
             logger.exception("Dialer callback recovery temporarily unavailable")
         await asyncio.sleep(2)
+
+
+def _queue_workplace_comment(conn, session_id: str, item_id: int, result: str, note: str) -> bool:
+    if not conn.execute("SELECT 1 FROM dialer_workplace_sessions WHERE session_id=?", (session_id,)).fetchone():
+        return False
+    labels = {"answered": "клиент ответил", "failed": "недозвон", "no_answer": "недозвон",
+              "busy": "занято", "unavailable": "номер недоступен", "voicemail": "автоответчик"}
+    if result not in labels:
+        return True
+    item = dict(conn.execute("SELECT * FROM dialer_queue_items WHERE id=?", (item_id,)).fetchone())
+    session = dict(conn.execute("SELECT * FROM dialer_sessions WHERE id=?", (session_id,)).fetchone())
+    key = hashlib.sha256(f"{session_id}:{item_id}:{item.get('last_call_id')}:{result}".encode()).hexdigest()
+    stamp = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m")
+    body = f"{stamp} ({session['manager_name']}) — {labels[result]}" + (f". {note}" if note else "")
+    conn.execute("""INSERT INTO dialer_comment_outbox(event_key,session_id,item_id,entity_id,body)
+        VALUES(?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""", (key, session_id, item_id, item["entity_id"], body))
+    return True
+
+
+async def deliver_pending_comments(session_id: str | None = None) -> None:
+    now = int(system_time.time())
+    where = " AND o.session_id=?" if session_id else ""
+    params = (now, now, session_id) if session_id else (now, now)
+    rows = store.rows("""SELECT o.*,q.entity_type FROM dialer_comment_outbox o JOIN dialer_queue_items q ON q.id=o.item_id
+        WHERE ((o.status='pending' AND o.next_attempt<=?) OR (o.status='sending' AND o.leased_until<=?))"""
+        + where + " ORDER BY event_key LIMIT 20", params)
+    for row in rows:
+        with store.db() as conn:
+            claimed = conn.execute("""UPDATE dialer_comment_outbox SET status='sending',leased_until=?,attempts=attempts+1
+                WHERE event_key=? AND ((status='pending' AND next_attempt<=?) OR (status='sending' AND leased_until<=?))""",
+                (now + 120, row["event_key"], now, now))
+        if claimed.rowcount != 1:
+            continue
+        try:
+            await asyncio.wait_for(BitrixClient().add_crm_timeline_comment(row["entity_type"], row["entity_id"], row["body"]), timeout=8)
+        except Exception:
+            store.execute("""UPDATE dialer_comment_outbox SET status='pending',next_attempt=?,last_error=?
+                WHERE event_key=?""", (now + min(300, 2 ** min(int(row["attempts"]) + 1, 8)),
+                "Битрикс не подтвердил запись. Комментарий сохранён локально и будет отправлен повторно.", row["event_key"]))
+        else:
+            store.execute("UPDATE dialer_comment_outbox SET status='sent',last_error='' WHERE event_key=?", (row["event_key"],))
+
+
+def set_auto_advance(session_id: str, telegram_id: int, enabled: bool) -> dict:
+    _owned_session(session_id, telegram_id)
+    with store.db() as conn:
+        changed = conn.execute("""UPDATE dialer_sessions SET auto_advance=?,updated_at=CURRENT_TIMESTAMP
+            WHERE id=? AND telegram_id=? AND status IN ('active','paused')""", (int(enabled), session_id, telegram_id))
+        if changed.rowcount != 1:
+            raise DialerError("Очередь уже завершена.", 409)
+    return session_payload(session_id, telegram_id)
+
+
+def _complete_if_exhausted(session_id: str) -> None:
+    store.execute("""UPDATE dialer_sessions SET status='completed',updated_at=CURRENT_TIMESTAMP
+        WHERE id=? AND status IN ('active','paused') AND NOT EXISTS (
+            SELECT 1 FROM dialer_queue_items WHERE session_id=?
+            AND status IN ('pending','error','starting','calling','connected','awaiting_confirmation'))""",
+        (session_id, session_id))

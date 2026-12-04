@@ -26,6 +26,9 @@ async def lifespan(app):
     tasks = {"outbox_sync": asyncio.create_task(sync.outbox_sync_loop(
         api.store, settings.distribution_confirmer_id_set, interval,
     ), name="outbox_sync")}
+    if getattr(settings, "outreach_sync_enabled", False):
+        from .outreach.api import sync_loop
+        tasks["outreach_sync"] = asyncio.create_task(sync_loop(api.store, settings.outreach_sync_seconds), name="outreach_sync")
     if legacy_path:
         tasks["legacy_distribution_sync"] = asyncio.create_task(sync.sync_loop(
             api.store, Path(legacy_path), settings.legacy_distribution_confirmer_id_set,
@@ -35,6 +38,9 @@ async def lifespan(app):
     try:
         yield
     finally:
+        manual_sync = getattr(api.app.state, "outreach_sync_task", None)
+        if manual_sync is not None:
+            tasks["outreach_manual_sync"] = manual_sync
         for task in tasks.values():
             task.cancel()
         for task in tasks.values():

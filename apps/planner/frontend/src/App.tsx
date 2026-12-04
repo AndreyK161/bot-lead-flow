@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import Leads, { type QueueDraft } from './Leads';
+import CallWorkspace from './CallWorkspace';
+import CareWorkspace from './CareWorkspace';
 import { api, isTelegramSession, webLogout } from './api';
 import type { Audit, Client, CrmPerformance, CrmSummary, DialerFilters, DialerPayload, Employee, GoalRequest, Me, Plan, Task } from './types';
+
+// Temporarily keep the unfinished day-planner screens out of the release menu.
+const legacyPlannerUi = import.meta.env.VITE_LEGACY_PLANNER_UI === 'true';
 
 const kindName = { quantitative: 'План / факт', general: 'Задача', client: 'По клиенту', bitrix: 'Bitrix24' };
 const statusName = { todo: 'К выполнению', in_progress: 'В работе', done: 'Выполнена', moved: 'Перенесена', draft: 'Черновик', approved: 'Подтверждён', closed: 'День закрыт', pending: 'Ожидает решения', rejected: 'Отклонён', cancelled: 'Отменён' };
@@ -34,6 +40,9 @@ type Modal = { type: 'task' | 'goal' | 'move'; task?: Task } | { type: 'employee
 
 export default function App({ client = api, demo = false }: { client?: Client; demo?: boolean }) {
   const [me, setMe] = useState<Me>();
+  const [dealFocus, setDealFocus] = useState<string>();
+  const openDeal = (id: string) => { setDealFocus(id); setSection('deals'); };
+  const [callDraft, setCallDraft] = useState<QueueDraft>();
   const [serverToday, setServerToday] = useState('');
   const today = serverToday || me?.today || '';
   const [section, setSection] = useState('home');
@@ -99,6 +108,7 @@ export default function App({ client = api, demo = false }: { client?: Client; d
     let alive = true;
     client<Me>('/me').then(value => {
       if (!alive) return;
+      setSection(legacyPlannerUi ? 'home' : value.user.role === 'supervisor' ? 'outreach' : 'leads');
       setMe(value); setServerToday(value.today); setDay(value.today); setProfileStart(value.today); setProfileEnd(value.today); setDialerFrom(value.today); setDialerTo(value.today);
       if (value.user.role === 'manager') setEmployeeId(value.user.id);
     }).catch(e => { if (alive) { setError(e.message); setLoading(false); } });
@@ -155,6 +165,7 @@ export default function App({ client = api, demo = false }: { client?: Client; d
     };
     if ((scope === 'all' || scope === 'employees') && supervisor)
       void load<Employee[]>('employees', '/employees', staff => { setEmployees(staff); setEmployeesLoaded(true); });
+    if (!legacyPlannerUi) { setLoading(false); return; }
     if (scope === 'all' || scope === 'requests') void load<GoalRequest[]>('requests', '/requests', setRequests);
     if (scope === 'all' || scope === 'distributions') void load<typeof distributions>('distributions', `/distributions${query}`, setDistributions);
     if ((scope === 'all' || scope === 'crm') && employeeId)
@@ -255,7 +266,7 @@ export default function App({ client = api, demo = false }: { client?: Client; d
   }, [client, me, dialerFilters, dialerView]);
 
   useEffect(() => {
-    if (section !== 'calls' || !me) return;
+    if (section !== 'calls' || !me || me.user.role !== 'supervisor') return;
     void loadDialer();
     const timer = setInterval(() => { if (!document.hidden) void loadDialer(true); }, 2500);
     return () => { clearInterval(timer); dialerVersion.current++; };
@@ -315,7 +326,8 @@ export default function App({ client = api, demo = false }: { client?: Client; d
   const selectedTasks = tasks.filter(t => filter === 'all' || t.status === filter);
   const elapsed = (t: Task) => t.actual_seconds + (t.timer_started ? Math.max(0, Math.floor((now + offset) / 1000) - t.timer_started) : 0);
   const pending = requests.filter(r => r.status === 'pending').length;
-  const tabs = supervisor ? [['home', 'Обзор отдела'], ['people', 'Сотрудники'], ['calls', 'Обзвон'], ['plan', 'Планы'], ['results', 'Прогресс'], ['requests', 'Согласования'], ['history', 'История'], ['reports', 'Отчёты']] : [['home', 'Главная'], ['profile', 'Мой профиль'], ['calls', 'Обзвон'], ['plan', 'Мой план'], ['tasks', 'Задачи'], ['results', 'Мои результаты'], ['history', 'История']];
+  const legacyTabs = supervisor ? [['home', 'Обзор отдела'], ['people', 'Сотрудники'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение'], ['plan', 'Планы'], ['results', 'Прогресс'], ['requests', 'Согласования'], ['history', 'История'], ['reports', 'Отчёты']] : [['home', 'Главная'], ['leads', 'Мои лиды'], ['deals', 'Мои сделки'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение'], ['profile', 'Мой профиль'], ['plan', 'Мой план'], ['tasks', 'Задачи'], ['results', 'Мои результаты'], ['history', 'История']];
+  const tabs = legacyPlannerUi ? legacyTabs : supervisor ? [['outreach', 'Сопровождение'], ['people', 'Сотрудники']] : [['leads', 'Мои лиды'], ['deals', 'Мои сделки'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение']];
 
   if (!me) return <div className="welcome"><div className="brand-mark"><Icon name="plan" size={32}/></div><p className="eyebrow">ОТДЕЛ ПРОДАЖ</p><h1>Хороший день<br/>начинается с плана.</h1><p>{loading ? 'Открываем ваше рабочее пространство…' : error}</p>{!loading && <div className="actions"><button onClick={() => window.location.reload()}>Попробовать снова</button>{!isTelegramSession() && <button className="secondary" onClick={() => void webLogout()}>Вернуться ко входу</button>}</div>}<span className="muted">Планы, задачи и результаты — в одном месте</span></div>;
 
@@ -417,18 +429,21 @@ export default function App({ client = api, demo = false }: { client?: Client; d
   </>;
 
   return <div className="shell">
-    {import.meta.env.DEV && demo && <div className="demo-banner">ДЕМОНСТРАЦИЯ · Пример интерфейса, данные вымышлены · <a href="/preview.html?role=manager">Менеджер</a> / <a href="/preview.html?role=supervisor">Руководитель</a></div>}
-    <div className="workspace"><aside className="sidebar"><button className="brand" onClick={() => navigate('home')}><span className="brand-mark">П</span><span><b>План дня</b><small>РАБОЧЕЕ ПРОСТРАНСТВО</small></span></button><p className="nav-caption">{supervisor ? 'УПРАВЛЕНИЕ ОТДЕЛОМ' : 'ЛИЧНЫЙ КАБИНЕТ'}</p><nav aria-label="Разделы">{tabs.map(([key, title]) => <button key={key} className={section === key ? 'active' : ''} onClick={() => navigate(key)}><Icon name={key === 'reports' ? 'results' : key === 'profile' ? 'people' : key}/><span>{title}</span>{key === 'requests' && pending > 0 && <em>{pending}</em>}</button>)}</nav><div className="sidebar-bottom"><span className="connection-dot"/>Lead Flow подключён<small>{me.crm.connected ? 'Bitrix24 и телефония доступны' : me.crm.message}</small></div><button className="profile" onClick={() => !supervisor && setSection('profile')}><div className="avatar">{me.user.name[0]}</div><div><b>{me.user.name}</b><span>{supervisor ? 'Руководитель' : 'Менеджер · открыть профиль'}</span></div></button></aside>
+    {import.meta.env.DEV && demo && <div className="demo-banner">ДЕМОНСТРАЦИЯ · Данные вымышлены · Звонки имитируются</div>}
+    <div className="workspace"><aside className="sidebar"><button className="brand" onClick={() => navigate(legacyPlannerUi ? 'home' : supervisor ? 'outreach' : 'leads')}><span className="brand-mark">П</span><span><b>План дня</b><small>РАБОЧЕЕ ПРОСТРАНСТВО</small></span></button><p className="nav-caption">{supervisor ? 'УПРАВЛЕНИЕ ОТДЕЛОМ' : 'ЛИЧНЫЙ КАБИНЕТ'}</p><nav aria-label="Разделы">{tabs.map(([key, title]) => <button key={key} className={section === key ? 'active' : ''} onClick={() => navigate(key)}><Icon name={key === 'reports' ? 'results' : ['profile', 'leads', 'deals', 'outreach'].includes(key) ? 'people' : key}/><span>{title}</span>{key === 'requests' && pending > 0 && <em>{pending}</em>}</button>)}</nav><div className="sidebar-bottom"><span className="connection-dot"/>Lead Flow подключён<small>{me.crm.connected ? 'Bitrix24 и телефония доступны' : me.crm.message}</small></div>{legacyPlannerUi ? <button className="profile" onClick={() => !supervisor && setSection('profile')}><div className="avatar">{me.user.name[0]}</div><div><b>{me.user.name}</b><span>{supervisor ? 'Руководитель' : 'Менеджер · открыть профиль'}</span></div></button> : <div className="profile"><div className="avatar">{me.user.name[0]}</div><div><b>{me.user.name}</b><span>{supervisor ? 'Руководитель' : 'Менеджер'}</span></div></div>}</aside>
     <div className="main-shell"><header className="topbar"><span>Рабочее пространство <span className="crumb">/ {tabs.find(t => t[0] === section)?.[1]}</span></span><div><span className="top-date">{dateLabel(today)}</span>{!isTelegramSession() && <button className="quiet web-logout" onClick={webLogout}>Выйти</button>}<span className="avatar small">{me.user.name[0]}</span></div></header><main className="page-content">
-      <div className="page-title"><div><p className="eyebrow">{supervisor ? 'КОМАНДА И РЕЗУЛЬТАТ' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</p><h1>{tabs.find(t => t[0] === section)?.[1]}</h1></div><button className="quiet" disabled={busy || loading || profileLoading || dialerLoading} onClick={() => section === 'profile' ? void loadPerformance() : section === 'calls' ? void loadDialer() : refresh().catch(e => setError(e.message))}>Обновить</button></div>
+      <div className="page-title"><div><p className="eyebrow">{supervisor ? 'КОМАНДА И РЕЗУЛЬТАТ' : 'РАБОЧЕЕ ПРОСТРАНСТВО'}</p><h1>{tabs.find(t => t[0] === section)?.[1]}</h1></div>{!['leads', 'deals', 'outreach', ...(!supervisor ? ['calls'] : [])].includes(section) && <button className="quiet" disabled={busy || loading || profileLoading || dialerLoading} onClick={() => section === 'profile' ? void loadPerformance() : section === 'calls' ? void loadDialer() : refresh().catch(e => setError(e.message))}>Обновить</button>}</div>
       {error && <div className="error" role="alert">{error}<button className="icon-button" aria-label="Закрыть ошибку" onClick={() => setError('')}><Icon name="close"/></button></div>}
       {Object.entries(loadErrors).map(([key, message]) => <div className="error" role="alert" key={key}><span>{({ employees: 'Сотрудники', plans: 'Планы', requests: 'Согласования', distributions: 'Уведомления', history: 'История', crm: 'Bitrix24 и звонки' } as Record<string, string>)[key]}: {message}</span><button className="secondary" onClick={() => void refresh(key)}>Повторить загрузку</button></div>)}
       {toast && <div className="toast" role="status"><Icon name="check"/>{toast}</div>}
 
-      {section === 'home' ? (loading ? <div className="empty"><div className="spinner"/><p>Загружаем планы…</p></div> : loadErrors.plans ? <p className="notice">Планы не удалось загрузить. Повторите загрузку выше.</p> : renderDashboard()) : section === 'profile' && !supervisor ? renderProfile() : section === 'calls' ? renderDialer() : section === 'people' && supervisor ? <>
+      <div style={{ display: section === 'outreach' ? 'block' : 'none' }}><CareWorkspace key={me.user.id} client={client} user={me.user} today={today} visible={section === 'outreach'} onPeople={() => setSection('people')}/></div>
+      {!supervisor && <div style={{ display: section === 'calls' ? 'block' : 'none' }}><CallWorkspace client={client} onOpenDeal={openDeal} visible={section === 'calls'} draft={callDraft} onDraftChange={setCallDraft}/></div>}
+
+      {section === 'outreach' ? null : section === 'home' ? (loading ? <div className="empty"><div className="spinner"/><p>Загружаем планы…</p></div> : loadErrors.plans ? <p className="notice">Планы не удалось загрузить. Повторите загрузку выше.</p> : renderDashboard()) : section === 'leads' && !supervisor ? <Leads key="leads" client={client} onOpenDeal={openDeal} onQueue={value => { setCallDraft(value); setSection('calls'); }}/> : section === 'deals' && !supervisor ? <Leads key="deals" client={client} kind="deal" focusId={dealFocus} onQueue={value => { setCallDraft(value); setSection('calls'); }}/> : section === 'profile' && !supervisor ? renderProfile() : section === 'calls' ? (supervisor ? renderDialer() : null) : section === 'people' && supervisor ? <>
         <section className="hero"><p className="eyebrow">ВМЕСТЕ К ЦЕЛИ</p><h2>У каждого — ясный план.<br/>У вас — общая картина.</h2><p>{employeesLoaded ? `${employees.filter(e => e.active).length} сотрудника в команде` : loadErrors.employees ? 'Сотрудники не загружены' : 'Загрузка сотрудников'}</p><button className="light" onClick={() => setModal({ type: 'employee' })}><Icon name="plus"/>Добавить сотрудника</button></section>
         <div className="section-heading"><h2>Команда</h2><span className="muted">{dateLabel(today)}</span></div>
-        <div className="employee-grid">{employees.map(e => <section className="card employee" key={e.id}><div className="row"><div className="avatar">{e.name[0]}</div><div><h3>{e.name}</h3><span className="muted">{!e.active ? 'Доступ выключен' : e.telegram_id ? 'Менеджер' : 'Ожидает подключения Telegram'}</span></div></div><div className="actions"><button className="secondary" onClick={() => { setEmployeeId(e.id); setDay(today); setSection('plan'); }}>Открыть план <Icon name="arrow"/></button><button className="quiet" onClick={() => setModal({ type: 'employee', employee: e })}>Изменить</button></div></section>)}</div>
+        <div className="employee-grid">{employees.map(e => <section className="card employee" key={e.id}><div className="row"><div className="avatar">{e.name[0]}</div><div><h3>{e.name}</h3><span className="muted">{!e.active ? 'Доступ выключен' : e.telegram_id ? 'Менеджер' : 'Ожидает подключения Telegram'}</span></div></div><div className="actions">{legacyPlannerUi && <button className="secondary" onClick={() => { setEmployeeId(e.id); setDay(today); setSection('plan'); }}>Открыть план <Icon name="arrow"/></button>}<button className="quiet" onClick={() => setModal({ type: 'employee', employee: e })}>Изменить</button></div></section>)}</div>
       </> : section === 'requests' ? loadErrors.requests ? <p className="notice">Согласования не загружены. Повторите загрузку выше.</p> : <Requests requests={requests} supervisor={!!supervisor} busy={busy} act={act}/> : <>
         <div className="toolbar">{supervisor && <label>Сотрудник<select aria-label="Сотрудник" value={employeeId || ''} onChange={e => setEmployeeId(e.target.value ? Number(e.target.value) : undefined)}><option value="">Все менеджеры</option>{employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>}<label>Дата · Москва<input aria-label="Дата плана" type="date" value={day} onChange={e => { if (e.target.value) setDay(e.target.value); }}/></label>{day !== today && <button className="quiet" onClick={() => setDay(today)}>Сегодня</button>}</div>
         {distributions.filter(d => d.status !== 'imported').map(d => <aside className="notice" key={`${d.id}-${d.employee_id || 'system'}`}><strong>Требует рассмотрения</strong><p>{d.employee_name}{d.day && ` · ${dateLabel(d.day)}`}</p><p>{d.reason === 'plan_already_confirmed_or_closed' ? 'План уже подтверждён или день закрыт. Новое распределение сохранено отдельно, план не изменён.' : d.reason === 'import_retry' ? 'Запись не импортирована. Система повторяет попытки.' : 'Нужно проверить активность и привязку сотрудников. Распределение не применено автоматически.'}</p>{d.count !== null && <p>Назначено: {d.count} · Даты: {d.dates.map(dateLabel).join(', ')}</p>}</aside>)}

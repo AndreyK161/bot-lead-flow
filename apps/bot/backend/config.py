@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     # Входящий вебхук (Bitrix REST, для crm.lead.get/update, crm.status.list, user.get)
     bitrix_webhook_url: str
 
+    # Accompaniment sync is explicitly enabled when deploying the new module.
+    outreach_sync_enabled: bool = False
+    outreach_sync_seconds: int = Field(default=900, ge=60)
+
     # Токен исходящего вебхука ONCRMLEADADD — сверяется, чтобы принимать запросы только от Битрикса
     bitrix_application_token: str
 
@@ -127,6 +131,8 @@ class Settings(BaseSettings):
     deal_contract_date_field: str = "UF_CRM_CONTRACT_DATE_OP"
     mini_app_url: str = "https://flow.prav-buro.ru/miniapp"
     manager_app_url: str = "https://flow.prav-buro.ru/manager/"
+    # Enable only after verifying required-field validation in the CRM REST settings.
+    planner_crm_stage_validation_confirmed: bool = False
     manager_planner_database_path: str = "data/manager_planner.sqlite3"
     # Explicit opt-in; the core DATABASE_URL does not select Planner storage.
     manager_planner_database_url: str = ""

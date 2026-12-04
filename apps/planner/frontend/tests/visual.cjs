@@ -162,7 +162,8 @@ test('an outdated dialer poll cannot erase a newly created queue', async () => {
       if (!url.pathname.includes('/api/')) return route.continue();
       let data = [];
       if (url.pathname.endsWith('/session') && !url.pathname.endsWith('/dialer/session')) data = { authenticated: true };
-      else if (url.pathname.endsWith('/me')) data = { user: employees[0], today: day, timezone: 'Europe/Moscow', crm: { connected: false, message: 'mock' } };
+      else if (url.pathname.endsWith('/me')) data = { user: { ...employees[0], role: 'supervisor' }, today: day, timezone: 'Europe/Moscow', crm: { connected: false, message: 'mock' } };
+      else if (url.pathname.endsWith('/employees')) data = employees;
       else if (url.pathname.endsWith('/plans')) data = [];
       else if (url.pathname.endsWith('/summary')) data = { available: false, day, message: 'mock' };
       else if (url.pathname.endsWith('/dialer/filters')) data = { lead: [], deal: { '0': [], '2': [] } };
@@ -176,6 +177,7 @@ test('an outdated dialer poll cannot erase a newly created queue', async () => {
     await page.getByRole('navigation').getByRole('button', { name: 'Обзвон', exact: true }).click();
     const deadline = Date.now() + 7000;
     while (!stalePoll) { assert(Date.now() < deadline, 'background poll should start'); await new Promise(r => setTimeout(r, 20)); }
+    await page.getByRole('combobox', { name: /^Менеджер/ }).selectOption('1');
     await page.getByRole('button', { name: 'Загрузить очередь', exact: true }).click();
     await page.locator('.dialer-current').waitFor();
     const response = page.waitForResponse(r => r.url().endsWith('/dialer/session'));

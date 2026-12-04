@@ -1,13 +1,14 @@
 """Private manager-mode Planner API mounted inside Lead Flow."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import hashlib
 import time
 from datetime import date
 from pathlib import Path
 
-from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Body, Cookie, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,9 +17,12 @@ import httpx
 from apps.bot.backend.config import get_settings
 from apps.bot.backend import dialer, planner_access as access_registry
 
+from .leads import DealWorkplace, LeadWorkplace
+from apps.bot.backend.bitrix_client import BitrixApiError
+
 from .auth import InvalidInitData, InvalidTelegramLogin, issue_web_session, validate_init_data, validate_login_widget, validate_web_session
 from .integrations import CRM_STATUS, PlannerCRM
-from .models import DecisionInput, DialerResultInput, DialerSessionInput, EmployeeInput, EmployeePatch, GoalInput, MoveInput, PlanInput, TaskInput, TaskPatch, TimerInput
+from .models import StageChangeInput, WorkplaceDialerInput, DialerAutoInput, LeadDialerInput, DecisionInput, DialerResultInput, DialerSessionInput, EmployeeInput, EmployeePatch, GoalInput, MoveInput, PlanInput, TaskInput, TaskPatch, TimerInput
 from .storage_errors import DATABASE_ERRORS, INTEGRITY_ERRORS
 from .store import configured_store, DomainError, Store, today
 
@@ -337,6 +341,70 @@ def create_app() -> FastAPI:
         await sync_plan_tasks(user, result)
         return store.get_plan(user, plan_id)
 
+    async def lead_operation(operation):
+        try:
+            return await asyncio.wait_for(operation, timeout=12)
+        except (BitrixApiError, TimeoutError):
+            raise HTTPException(503, "Битрикс24 временно недоступен. Повторите загрузку.") from None
+
+    def lead_employee(user, employee_id):
+        employee = store.employee(user, employee_id)
+        if not employee.get("bitrix_id"):
+            raise HTTPException(409, "Сотрудник не привязан к Битрикс24.")
+        return int(employee["bitrix_id"])
+
+    @app.get("/api/leads")
+    async def leads(employee_id: int | None = None, stage: str | None = Query(None, max_length=100),
+                    start: int = Query(0, ge=0, le=1000000), q: str = Query("", max_length=200), user=Depends(actor)):
+        bitrix_id = lead_employee(user, employee_id)
+        return await lead_operation(LeadWorkplace().listing(bitrix_id, stage, start, q.strip()))
+
+    @app.get("/api/leads/{lead_id}")
+    async def lead_detail(lead_id: int, employee_id: int | None = None, user=Depends(actor)):
+        bitrix_id = lead_employee(user, employee_id)
+        if lead_id <= 0:
+            raise HTTPException(404, "Лид не найден.")
+        return await lead_operation(LeadWorkplace().detail(bitrix_id, lead_id))
+
+    @app.get("/api/leads/{lead_id}/qualification")
+    async def lead_qualification(lead_id: int, user=Depends(actor)):
+        bitrix_id = lead_employee(user, None)
+        if lead_id <= 0:
+            raise HTTPException(404, "Лид не найден.")
+        return await lead_operation(LeadWorkplace().qualification(bitrix_id, lead_id))
+
+    @app.get("/api/deals")
+    async def deals(employee_id: int | None = None, stage: str | None = Query(None, max_length=100),
+                    start: int = Query(0, ge=0, le=1000000), q: str = Query("", max_length=200), user=Depends(actor)):
+        bitrix_id = lead_employee(user, employee_id)
+        return await lead_operation(DealWorkplace().listing(bitrix_id, stage, start, q.strip()))
+
+    @app.get("/api/deals/{deal_id}")
+    async def deal_detail(deal_id: int, employee_id: int | None = None, user=Depends(actor)):
+        bitrix_id = lead_employee(user, employee_id)
+        if deal_id <= 0:
+            raise HTTPException(404, "Сделка не найдена.")
+        return await lead_operation(DealWorkplace().detail(bitrix_id, deal_id))
+
+    async def change_crm_stage(service, entity_id, body, user):
+        bitrix_id = lead_employee(user, None)
+        if entity_id <= 0:
+            raise HTTPException(404, "Клиент не найден.")
+        try:
+            return await asyncio.wait_for(service.move_stage(bitrix_id, entity_id, body.stage_id,
+                body.expected_stage_id, body.expected_updated_at,
+                qualification=body.qualification.model_dump() if body.qualification else None), timeout=12)
+        except (BitrixApiError, TimeoutError):
+            raise HTTPException(503, "Битрикс не подтвердил изменение. Обновите карточку перед повторной отправкой.") from None
+
+    @app.post("/api/leads/{lead_id}/stage")
+    async def lead_stage(lead_id: int, body: StageChangeInput, user=Depends(actor)):
+        return await change_crm_stage(LeadWorkplace(), lead_id, body, user)
+
+    @app.post("/api/deals/{deal_id}/stage")
+    async def deal_stage(deal_id: int, body: StageChangeInput, user=Depends(actor)):
+        return await change_crm_stage(DealWorkplace(), deal_id, body, user)
+
     @app.get("/api/crm/summary")
     async def crm_summary(employee_id: int | None = None, day: date | None = None, user=Depends(actor)):
         employee = store.employee(user, employee_id)
@@ -398,6 +466,62 @@ def create_app() -> FastAPI:
         _cache_put(_performance_cache, key, result, CRM_CACHE_SECONDS)
         return result
 
+    def dialer_actor_id(user):
+        value = user.get("telegram_id")
+        if not value:
+            raise HTTPException(409, "Для звонков привяжите Telegram к вашей учётной записи.")
+        return int(value)
+
+    @app.get("/api/leads/dialer/config")
+    def lead_dialer_config(user=Depends(actor)):
+        bitrix_id = lead_employee(user, None)
+        if not user.get("telegram_id"):
+            return {"available": False, "message": "Для звонков привяжите Telegram к вашей учётной записи."}
+        try:
+            dialer._dialer_config(str(bitrix_id))
+        except dialer.DialerError as exc:
+            return {"available": False, "message": exc.message}
+        return {"available": True, "message": "Звонок поступит на ваш телефон МегаФона, затем клиенту."}
+
+    @app.post("/api/leads/dialer/sessions", status_code=201)
+    async def lead_dialer_create(body: LeadDialerInput, user=Depends(actor)):
+        bitrix_id = lead_employee(user, None)
+        try:
+            day = date.fromisoformat(today())
+            return await dialer.create_session(
+                telegram_id=dialer_actor_id(user), bitrix_user_id=str(bitrix_id), manager_name=user["name"],
+                entity_type="lead", date_from=day, date_to=day, category_id=None, stage_ids=[],
+                auto_advance=body.auto_advance, lead_ids=[str(value) for value in body.lead_ids],
+            )
+        except dialer.DialerError as exc:
+            raise HTTPException(exc.status, exc.message) from None
+        except BitrixApiError:
+            raise HTTPException(503, "Не удалось загрузить лиды из Битрикса. Очередь не создана.") from None
+
+    @app.post("/api/dialer/workplace/sessions", status_code=201)
+    async def workplace_dialer_create(body: WorkplaceDialerInput, user=Depends(actor)):
+        bitrix_id = lead_employee(user, None)
+        try:
+            day = date.fromisoformat(today())
+            return await dialer.create_session(
+                telegram_id=dialer_actor_id(user), bitrix_user_id=str(bitrix_id), manager_name=user["name"],
+                entity_type=body.entity_type, date_from=day, date_to=day,
+                category_id=str(get_settings().track_deal_category_id) if body.entity_type == "deal" else None,
+                stage_ids=[], auto_advance=body.auto_advance,
+                entity_ids=[str(value) for value in body.entity_ids],
+            )
+        except dialer.DialerError as exc:
+            raise HTTPException(exc.status, exc.message) from None
+        except BitrixApiError:
+            raise HTTPException(503, "Не удалось загрузить клиентов из Битрикса. Очередь не создана.") from None
+
+    @app.post("/api/dialer/sessions/{session_id}/auto")
+    def dialer_auto(session_id: str, body: DialerAutoInput, user=Depends(actor)):
+        try:
+            return dialer.set_auto_advance(session_id, dialer_actor_id(user), body.enabled)
+        except dialer.DialerError as exc:
+            raise HTTPException(exc.status, exc.message) from None
+
     @app.get("/api/dialer/filters")
     async def dialer_filters(user=Depends(actor)):
         try:
@@ -408,7 +532,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/dialer/session")
     def dialer_session(user=Depends(actor)):
-        return dialer.current_session(int(user["telegram_id"]))
+        return dialer.current_session(dialer_actor_id(user))
 
     @app.post("/api/dialer/sessions", status_code=201)
     async def create_dialer_session(body: DialerSessionInput, user=Depends(actor)):
@@ -417,7 +541,7 @@ def create_app() -> FastAPI:
             raise HTTPException(409, "Менеджер не привязан к пользователю Bitrix24.")
         try:
             return await dialer.create_session(
-                telegram_id=int(user["telegram_id"]),
+                telegram_id=dialer_actor_id(user),
                 bitrix_user_id=str(employee["bitrix_id"]),
                 manager_name=str(employee["name"]),
                 entity_type=body.entity_type,
@@ -433,7 +557,7 @@ def create_app() -> FastAPI:
     @app.post("/api/dialer/sessions/{session_id}/start")
     async def start_dialer_session(session_id: str, user=Depends(actor)):
         try:
-            return await dialer.start_next(session_id, int(user["telegram_id"]))
+            return await dialer.start_next(session_id, dialer_actor_id(user))
         except dialer.DialerError as exc:
             raise HTTPException(exc.status, exc.message) from None
 
@@ -441,7 +565,7 @@ def create_app() -> FastAPI:
     async def dialer_result(session_id: str, body: DialerResultInput, user=Depends(actor)):
         try:
             return await dialer.resolve(
-                session_id, body.item_id, body.result, int(user["telegram_id"]),
+                session_id, body.item_id, body.result, dialer_actor_id(user), note=body.comment,
             )
         except dialer.DialerError as exc:
             raise HTTPException(exc.status, exc.message) from None
@@ -449,7 +573,7 @@ def create_app() -> FastAPI:
     @app.post("/api/dialer/sessions/{session_id}/cancel")
     def cancel_dialer_session(session_id: str, user=Depends(actor)):
         try:
-            return dialer.cancel(session_id, int(user["telegram_id"]))
+            return dialer.cancel(session_id, dialer_actor_id(user))
         except dialer.DialerError as exc:
             raise HTTPException(exc.status, exc.message) from None
 
@@ -500,6 +624,9 @@ def create_app() -> FastAPI:
     @app.post("/api/requests/{request_id}/decision")
     def decision(request_id: int, body: DecisionInput, user=Depends(actor)):
         return store.decide(user, request_id, body.decision, body.comment)
+
+    from .outreach.api import register as register_outreach
+    register_outreach(app, actor, lambda: store)
 
     if static_path.is_dir():
         app.mount("/", StaticFiles(directory=static_path, html=True), name="planner-web")

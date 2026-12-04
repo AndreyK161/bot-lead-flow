@@ -224,5 +224,5 @@ class PlannerCRM:
         }
 
 
-CRM_STATUS = {"connected": True, "message": "Bitrix24 и звонки МегаФона подключены в режиме чтения.",
+CRM_STATUS = {"connected": True, "message": "Bitrix24 и звонки МегаФона подключены.",
               "deal_categories": [0, 2], "long_call_seconds": 180, "read_only": True}

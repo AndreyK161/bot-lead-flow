@@ -105,3 +105,31 @@ class DialerSessionInput(Input):
 class DialerResultInput(Input):
     item_id: Id
     result: Literal["answered", "failed", "voicemail", "skipped", "postponed", "retry"]
+    comment: Text = ""
+
+
+class LeadDialerInput(Input):
+    lead_ids: list[Id] = Field(min_length=1, max_length=100)
+    auto_advance: bool = False
+
+
+class DialerAutoInput(Input):
+    enabled: bool
+
+
+class WorkplaceDialerInput(Input):
+    entity_type: Literal["lead", "deal"]
+    entity_ids: list[Id] = Field(min_length=1, max_length=100)
+    auto_advance: bool = False
+
+
+class LeadQualificationInput(Input):
+    name: Annotated[str, Field(min_length=1, max_length=255)]
+    phone: Annotated[str, Field(min_length=1, max_length=80)]
+
+
+class StageChangeInput(Input):
+    stage_id: Annotated[str, Field(min_length=1, max_length=80)]
+    expected_stage_id: Annotated[str, Field(min_length=1, max_length=80)]
+    expected_updated_at: Annotated[str, Field(max_length=100)] = ""
+    qualification: LeadQualificationInput | None = None

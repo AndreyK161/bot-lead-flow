@@ -159,6 +159,7 @@ class BitrixClient:
         select = list(dict.fromkeys(LEAD_SELECT_FIELDS + [
             self._lead_failure_reason_field,
             self._lead_handoff_at_field,
+            "STATUS_SEMANTIC_ID",
         ]))
         return await self._call("crm.lead.get", {"id": lead_id, "select": select})
 
@@ -595,6 +596,7 @@ class BitrixClient:
         select = list(dict.fromkeys(DEAL_SELECT_FIELDS + [
             settings.deal_refusal_reason_field,
             settings.deal_contract_date_field,
+            "STAGE_SEMANTIC_ID",
         ]))
         return await self._call("crm.deal.get", {"id": deal_id, "select": select})
 
