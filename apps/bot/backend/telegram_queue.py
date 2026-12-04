@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from redis import Redis
-from rq import Queue, Retry
+from rq import Queue, Retry, Worker
 
 from apps.bot.backend.config import get_settings
 from apps.bot.backend.telegram_client import send_telegram_message
@@ -106,9 +107,21 @@ def health() -> dict[str, Any]:
     connection = _connection()
     connection.ping()
     queue = _queue()
+    now = datetime.now(timezone.utc)
+    active = 0
+    for worker in Worker.all(queue=queue):
+        heartbeat = worker.last_heartbeat
+        if heartbeat is None or worker.get_state() not in {"idle", "busy", "started"}:
+            continue
+        heartbeat = heartbeat if heartbeat.tzinfo else heartbeat.replace(tzinfo=timezone.utc)
+        if (now-heartbeat).total_seconds() <= worker.worker_ttl:
+            active += 1
+    failed = queue.failed_job_registry.count
     return {
-        "status": "ok",
+        "status": "ok" if active else "unavailable",
+        "workers": active,
         "queued": queue.count,
-        "failed": queue.failed_job_registry.count,
+        "failed": failed,
+        "delivery_status": "degraded" if failed else "ok",
         "scheduled": queue.scheduled_job_registry.count,
     }

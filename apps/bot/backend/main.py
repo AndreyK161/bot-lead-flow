@@ -34,6 +34,9 @@ from apps.bot.backend.formatter import (
 )
 from apps.bot.backend.sales_team import assignable_sales_users
 from apps.bot.backend.telegram_client import (
+    TelegramRecipientUnavailable,
+    TelegramRecipientCheckFailed,
+    validate_private_recipient,
     answer_callback_query,
     edit_message_reply_markup,
     edit_message_text,
@@ -848,6 +851,11 @@ async def _handle_callback(callback_query: dict, settings, update_id: int) -> No
             bitrix_user_id, telegram_id = parts[1], int(parts[2])
             client = BitrixClient()
             bitrix_name = await client.get_user_name(bitrix_user_id) or bitrix_user_id
+            try:
+                await validate_private_recipient(telegram_id)
+            except (TelegramRecipientUnavailable, TelegramRecipientCheckFailed) as error:
+                await answer_callback_query(callback_id, text=str(error), show_alert=True)
+                return
             store.link_manager(bitrix_user_id, bitrix_name, telegram_id)
             await edit_message_text(chat_id, message_id, f"✅ Привязано: {bitrix_name} → {telegram_id}", reply_markup={"inline_keyboard": []})
             await answer_callback_query(callback_id, text="Привязка сохранена")
@@ -905,7 +913,8 @@ async def health():
         from apps.bot.backend import telegram_queue
         queue_state = await asyncio.to_thread(telegram_queue.health)
         checks["telegram_queue"] = queue_state
-        healthy = healthy and int(queue_state.get("failed") or 0) == 0
+        # Historical delivery errors are actionable warnings, not process/readiness failures.
+        healthy = healthy and queue_state.get("status") == "ok"
     except Exception:
         checks["telegram_queue"] = {"status": "unavailable"}
         healthy = False
@@ -935,5 +944,8 @@ async def health():
         checks["bitrix_reconciliation"] = {"status": "invalid"}
         healthy = False
 
-    payload = {"status": "ok" if healthy else "unavailable", "checks": checks}
+    warnings = []
+    if int((checks.get("telegram_queue") or {}).get("failed") or 0) > 0:
+        warnings.append("telegram_delivery_failed")
+    payload = {"status": "ok" if healthy else "unavailable", "checks": checks, "warnings": warnings}
     return payload if healthy else JSONResponse(payload, status_code=503)

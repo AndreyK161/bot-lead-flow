@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -57,14 +58,31 @@ class TelegramQueueTests(unittest.IsolatedAsyncioTestCase):
         queue.scheduled_job_registry.count = 2
         with patch.object(telegram_queue, '_connection', return_value=connection), patch.object(
             telegram_queue, '_queue', return_value=queue,
-        ):
+        ), patch.object(telegram_queue.Worker, 'all', return_value=[SimpleNamespace(last_heartbeat=datetime.now(timezone.utc), worker_ttl=420, get_state=lambda:'idle')]):
             result = telegram_queue.health()
 
         connection.ping.assert_called_once_with()
         self.assertEqual(result, {
-            'status': 'ok', 'queued': 4, 'failed': 1, 'scheduled': 2,
+            'status': 'ok', 'workers': 1, 'delivery_status': 'degraded', 'queued': 4, 'failed': 1, 'scheduled': 2,
         })
 
+
+    def test_missing_stale_or_suspended_worker_is_not_healthy(self):
+        queue=Mock();queue.count=0;queue.failed_job_registry.count=0;queue.scheduled_job_registry.count=0
+        stale=SimpleNamespace(last_heartbeat=datetime.now(timezone.utc)-timedelta(seconds=500),worker_ttl=420,get_state=lambda:'idle')
+        suspended=SimpleNamespace(last_heartbeat=datetime.now(timezone.utc),worker_ttl=420,get_state=lambda:'suspended')
+        for workers in ([],[stale],[suspended]):
+            with patch.object(telegram_queue,'_connection'),patch.object(telegram_queue,'_queue',return_value=queue),patch.object(telegram_queue.Worker,'all',return_value=workers):
+                state=telegram_queue.health()
+            self.assertEqual(state['status'],'unavailable')
+            self.assertEqual(state['workers'],0)
+
+    def test_worker_running_a_job_remains_healthy(self):
+        queue=Mock();queue.count=1;queue.failed_job_registry.count=0;queue.scheduled_job_registry.count=0
+        worker=SimpleNamespace(last_heartbeat=datetime.now(timezone.utc).replace(tzinfo=None),worker_ttl=420,get_state=lambda:'busy')
+        with patch.object(telegram_queue,'_connection'),patch.object(telegram_queue,'_queue',return_value=queue),patch.object(telegram_queue.Worker,'all',return_value=[worker]):
+            state=telegram_queue.health()
+        self.assertEqual(state['status'],'ok');self.assertEqual(state['delivery_status'],'ok')
 
 if __name__ == '__main__':
     unittest.main()

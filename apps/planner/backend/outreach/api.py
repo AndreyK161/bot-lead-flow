@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, Query
 from pydantic import Field, field_validator
 from apps.bot.backend.bitrix_client import BitrixApiError
+from apps.bot.backend.telegram_client import validate_private_recipient, TelegramRecipientUnavailable, TelegramRecipientCheckFailed
 from ..models import Input, Id
 from ..store import DomainError
 from .store import CareStore, encoded, today
@@ -200,12 +201,23 @@ def register(app, actor_dependency, planner_provider):
         return care.save_profile(user, employee_id, body.model_dump())
 
     @app.post("/api/outreach/staff/{employee_id}/access")
-    def access(employee_id: int, body: AccessInput, user=Depends(actor_dependency), care=Depends(storage)):
+    async def access(employee_id: int, body: AccessInput, user=Depends(actor_dependency), care=Depends(storage)):
         care.supervisor(user)
         with care.planner.connection() as db:
             person = db.execute("SELECT id,name,telegram_id,bitrix_id,active,role FROM employees WHERE id=?", (employee_id,)).fetchone()
         if not person or person["role"] != "manager" or not person["telegram_id"] or not person["bitrix_id"] or body.enabled and not person["active"]:
             raise DomainError("Для входа нужен активный менеджер с Telegram ID и ID Битрикса. Укажите их в разделе сотрудников.", 422)
+        if body.enabled:
+            try:
+                await validate_private_recipient(person["telegram_id"])
+            except TelegramRecipientUnavailable as error:
+                raise DomainError(str(error), 422) from None
+            except TelegramRecipientCheckFailed as error:
+                raise DomainError(str(error), 503) from None
+            with care.planner.connection() as db:
+                current = db.execute("SELECT id,name,telegram_id,bitrix_id,active,role FROM employees WHERE id=?", (employee_id,)).fetchone()
+            if current is None or dict(current) != dict(person):
+                raise DomainError("Данные сотрудника изменились во время проверки. Обновите список и повторите действие.", 409)
         from apps.bot.backend import store as registry
         # A supervisor can grant only manager access, never replace owner/supervisor identities.
         with registry.db() as db:

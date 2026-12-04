@@ -717,6 +717,33 @@ class RoleSeparationTests(WebhookTestCase):
 
 
 class LinkFlowTests(WebhookTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.recipient_check = AsyncMock(return_value={"id": 555, "type": "private"})
+        self.enterContext(patch('apps.bot.backend.main.validate_private_recipient', new=self.recipient_check))
+
+    async def test_unavailable_chat_does_not_replace_an_existing_mapping(self):
+        from apps.bot.backend.telegram_client import TelegramRecipientUnavailable
+        store.link_manager('460','Никита Продажников',556)
+        self.recipient_check.side_effect = TelegramRecipientUnavailable('Проверьте ID и нажмите «Старт».')
+        request = json_request(headers={'X-Telegram-Bot-Api-Secret-Token':'secret'},
+            callback_query={'id':'cb','from':{'id':200},'data':'link_to:460:555',
+                            'message':{'chat':{'id':200},'message_id':10,'text':'x'}})
+        await main.telegram_webhook(request)
+        self.assertEqual(store.manager_telegram_ids('460'),[556])
+        self.answer_cb.assert_awaited_once_with('cb',text='Проверьте ID и нажмите «Старт».',show_alert=True)
+        self.edit_text.assert_not_awaited()
+
+    async def test_transient_telegram_error_never_saves_a_mapping(self):
+        from apps.bot.backend.telegram_client import TelegramRecipientCheckFailed
+        self.recipient_check.side_effect=TelegramRecipientCheckFailed('Telegram временно недоступен.')
+        request=json_request(headers={'X-Telegram-Bot-Api-Secret-Token':'secret'},
+            callback_query={'id':'cb','from':{'id':200},'data':'link_to:460:555',
+                            'message':{'chat':{'id':200},'message_id':10,'text':'x'}})
+        await main.telegram_webhook(request)
+        self.assertEqual(store.manager_telegram_ids('460'),[])
+        self.answer_cb.assert_awaited_once_with('cb',text='Telegram временно недоступен.',show_alert=True)
+
     async def test_full_link_cycle_stores_mapping(self):
         store.record_start(555, 'ivan', 'Иван')
 

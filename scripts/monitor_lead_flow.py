@@ -109,13 +109,24 @@ def telegram_webhook(token: str) -> dict:
 
 def run_checks() -> dict[str, str]:
     checks: dict[str, str] = {}
+    bot_payload: dict = {}
+    def bot_health():
+        bot_payload.update(http_json("http://127.0.0.1:8081/health"))
+    def delivery_health():
+        if not bot_payload:
+            return  # The failed bot health check is already reported separately.
+        queue = (bot_payload.get("checks") or {}).get("telegram_queue") or {}
+        failed = int(queue.get("failed") or 0)
+        if failed:
+            raise RuntimeError(f"{failed} неотправленных сообщений; проверьте получателей и failed-очередь")
     actions = {
         "bot container": lambda: docker_state("leadflow-bot"),
         "planner container": lambda: docker_state("leadflow-planner"),
         "postgres container": lambda: docker_state("bot-lead-flow-postgres-1"),
         "redis container": lambda: docker_state("leadflow-redis"),
         "telegram worker": lambda: docker_state("leadflow-telegram-worker"),
-        "bot health": lambda: http_json("http://127.0.0.1:8081/health"),
+        "bot health": bot_health,
+        "Telegram delivery": delivery_health,
         "planner health": lambda: http_json("http://127.0.0.1:8082/health"),
         "public bot": lambda: http_json("https://tg.prav-buro.ru/health"),
         "public planner": lambda: http_json("https://flow.prav-buro.ru/health"),

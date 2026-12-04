@@ -67,5 +67,17 @@ class MonitorLeadFlowTests(unittest.TestCase):
             self.assertEqual(monitor.telegram_chat_id(), "1297686797")
 
 
+    def test_delivery_errors_alert_separately_while_bot_readiness_is_ok(self):
+        payload={'status':'ok','checks':{'telegram_queue':{'status':'ok','workers':1,'failed':4}},'warnings':['telegram_delivery_failed']}
+        with patch.object(monitor,'http_json',return_value=payload),patch.object(monitor,'docker_state'),patch.object(monitor,'newest_backup_age'),patch.object(monitor,'disk_usage'),patch.object(monitor,'telegram_webhook'),patch.object(monitor,'dotenv_token',return_value='synthetic'):
+            failures=monitor.run_checks()
+        self.assertEqual(set(failures),{'Telegram delivery'})
+        self.assertIn('4',failures['Telegram delivery'])
+
+    def test_resolved_delivery_errors_clear_separate_monitor_alert(self):
+        with patch.object(monitor,'http_json',return_value={'status':'ok','checks':{'telegram_queue':{'failed':0}}}),patch.object(monitor,'docker_state'),patch.object(monitor,'newest_backup_age'),patch.object(monitor,'disk_usage'),patch.object(monitor,'telegram_webhook'),patch.object(monitor,'dotenv_token',return_value='synthetic'):
+            self.assertEqual(monitor.run_checks(),{})
+
+
 if __name__ == "__main__":
     unittest.main()

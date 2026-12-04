@@ -258,7 +258,7 @@ class CareApiTests(CareFixture):
         url=f'/api/outreach/staff/{self.manager["id"]}/access'
         self.assertEqual(self.client.post(url,json={'enabled':True}).status_code,403)
         self.actor=self.admin
-        with patch.object(registry,'db',connection):
+        with patch.object(registry,'db',connection), patch('apps.planner.backend.outreach.api.validate_private_recipient',new=AsyncMock()):
             self.assertEqual(self.client.post(url,json={'enabled':True}).status_code,200)
             identity=registry.planner_access(self.manager['telegram_id'])
             self.assertEqual(identity['role'],'manager');self.assertEqual(identity['login_enabled'],1)
@@ -269,6 +269,26 @@ class CareApiTests(CareFixture):
             self.assertEqual(self.client.post(url,json={'enabled':True}).status_code,409)
             self.assertEqual(registry.planner_access(self.manager['telegram_id'])['role'],'owner')
 
+
+    def test_inaccessible_telegram_account_does_not_get_login_access(self):
+        from apps.bot.backend import store as registry
+        from apps.bot.backend.telegram_client import TelegramRecipientUnavailable
+        self.actor=self.admin
+        with patch('apps.planner.backend.outreach.api.validate_private_recipient',new=AsyncMock(side_effect=TelegramRecipientUnavailable('Неверный ID'))), patch.object(registry,'db') as db:
+            response=self.client.post(f'/api/outreach/staff/{self.manager["id"]}/access',json={'enabled':True})
+        self.assertEqual(response.status_code,422)
+        db.assert_not_called()
+
+    def test_employee_changed_during_telegram_validation_does_not_get_stale_access(self):
+        from apps.bot.backend import store as registry
+        self.actor=self.admin
+        async def changed(telegram_id):
+            with self.planner.connection(True) as db:
+                db.execute("UPDATE employees SET telegram_id=? WHERE id=?",(999001122,self.manager['id']))
+        with patch('apps.planner.backend.outreach.api.validate_private_recipient',new=AsyncMock(side_effect=changed)),patch.object(registry,'db') as db:
+            response=self.client.post(f'/api/outreach/staff/{self.manager["id"]}/access',json={'enabled':True})
+        self.assertEqual(response.status_code,409)
+        db.assert_not_called()
 
 
 class CareCRMTests(unittest.IsolatedAsyncioTestCase):

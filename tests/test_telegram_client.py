@@ -91,5 +91,41 @@ class TelegramMessageSplittingTests(unittest.IsolatedAsyncioTestCase):
         })
 
 
+
+class TelegramRecipientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checks_real_private_chat_without_sending_a_message(self):
+        from apps.bot.backend.telegram_client import validate_private_recipient
+        call=AsyncMock(return_value={"ok":True,"result":{"id":8579449545,"type":"private","first_name":"Алина"}})
+        with patch('apps.bot.backend.telegram_client._call',new=call):
+            result=await validate_private_recipient(8579449545)
+        self.assertEqual(result['id'],8579449545)
+        call.assert_awaited_once_with('getChat',{'chat_id':8579449545})
+
+    async def test_bad_ids_never_reach_telegram(self):
+        from apps.bot.backend.telegram_client import validate_private_recipient, TelegramRecipientUnavailable
+        with patch('apps.bot.backend.telegram_client._call',new=AsyncMock()) as call:
+            for id in (0,-1,True,'123',2**63):
+                with self.assertRaises(TelegramRecipientUnavailable):await validate_private_recipient(id)
+        call.assert_not_awaited()
+
+    async def test_missing_and_blocked_chats_are_distinguished_from_network_and_token_failures(self):
+        import httpx
+        from apps.bot.backend.telegram_client import validate_private_recipient, TelegramApiError, TelegramRecipientUnavailable, TelegramRecipientCheckFailed
+        for code in (400,403):
+            with patch('apps.bot.backend.telegram_client._call',new=AsyncMock(side_effect=TelegramApiError('chat not found',error_code=code))):
+                with self.assertRaises(TelegramRecipientUnavailable):await validate_private_recipient(123)
+        for error in (TelegramApiError('unauthorized',error_code=401),TelegramApiError('rate limit',error_code=429),httpx.ConnectError('credential-bearing request'),TimeoutError()):
+            with patch('apps.bot.backend.telegram_client._call',new=AsyncMock(side_effect=error)):
+                with self.assertRaises(TelegramRecipientCheckFailed) as result:await validate_private_recipient(123)
+                self.assertNotIn('credential-bearing',str(result.exception))
+
+    async def test_wrong_chat_or_malformed_response_is_rejected(self):
+        from apps.bot.backend.telegram_client import validate_private_recipient, TelegramRecipientCheckFailed, TelegramRecipientUnavailable
+        for result in ({},{'result':{'id':999,'type':'private'}},{'result':{'id':'123','type':'private'}}):
+            with patch('apps.bot.backend.telegram_client._call',new=AsyncMock(return_value=result)):
+                with self.assertRaises(TelegramRecipientCheckFailed):await validate_private_recipient(123)
+        with patch('apps.bot.backend.telegram_client._call',new=AsyncMock(return_value={'result':{'id':123,'type':'group'}})):
+            with self.assertRaises(TelegramRecipientUnavailable):await validate_private_recipient(123)
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from html.parser import HTMLParser
 from typing import Any
 
@@ -126,12 +127,47 @@ async def _call(method: str, payload: dict[str, Any]) -> dict[str, Any]:
         if response.status_code >= 400:
             if method.startswith("editMessage") and "message is not modified" in response.text:
                 return {"ok": True, "result": True}
-            raise TelegramApiError(f"{method}: {response.status_code} {response.text}")
+            raise TelegramApiError(f"{method}: {response.status_code} {response.text}", error_code=response.status_code)
     return response.json()
 
 
 class TelegramApiError(RuntimeError):
     """Telegram Bot API вернул ошибку — текст ответа содержит description с причиной."""
+    def __init__(self, message: str, *, error_code: int | None = None):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class TelegramRecipientUnavailable(ValueError):
+    """The ID is invalid or Telegram cannot expose a private chat to this bot."""
+
+
+class TelegramRecipientCheckFailed(RuntimeError):
+    """Availability could not be established; do not save a new binding."""
+
+
+async def validate_private_recipient(telegram_id: int) -> dict[str, Any]:
+    """Read Telegram's actual chat, without sending a test notification."""
+    if type(telegram_id) is not int or not 0 < telegram_id < 2**63:
+        raise TelegramRecipientUnavailable("Укажите корректный личный Telegram ID.")
+    try:
+        payload = await asyncio.wait_for(_call("getChat", {"chat_id": telegram_id}), timeout=5)
+    except TelegramApiError as error:
+        if error.error_code in {400, 403}:
+            raise TelegramRecipientUnavailable(
+                "Telegram не видит этот чат. Проверьте ID: сотрудник должен открыть именно нашего бота и нажать «Старт»."
+            ) from None
+        raise TelegramRecipientCheckFailed("Telegram временно не подтвердил чат. Привязка не изменена.") from None
+    except (httpx.HTTPError, TimeoutError):
+        raise TelegramRecipientCheckFailed("Не удалось связаться с Telegram. Привязка не изменена; повторите позже.") from None
+    chat = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(chat, dict) or type(chat.get("id")) is not int or chat["id"] != telegram_id:
+        raise TelegramRecipientCheckFailed("Telegram вернул некорректный ответ. Привязка не изменена.")
+    if chat.get("type") != "private":
+        raise TelegramRecipientUnavailable("Для сотрудника нужен личный Telegram-аккаунт, а не группа или канал.")
+    return chat
+
+
 
 
 async def send_telegram_message(
