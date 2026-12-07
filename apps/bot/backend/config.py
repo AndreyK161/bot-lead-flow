@@ -133,6 +133,7 @@ class Settings(BaseSettings):
     manager_app_url: str = "https://flow.prav-buro.ru/manager/"
     # Enable only after verifying required-field validation in the CRM REST settings.
     planner_crm_stage_validation_confirmed: bool = False
+    planner_lead_qualification_enabled: bool = False
     manager_planner_database_path: str = "data/manager_planner.sqlite3"
     # Explicit opt-in; the core DATABASE_URL does not select Planner storage.
     manager_planner_database_url: str = ""

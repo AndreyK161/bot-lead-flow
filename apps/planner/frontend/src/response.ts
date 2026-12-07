@@ -32,6 +32,24 @@ const leads = (v: unknown) => object(v) && number(v.processed) && object(v.stage
 const pipeline = (v: unknown) => object(v) && ['category_id','total','amount'].every(k => number(v[k])) && object(v.stages) && Object.values(v.stages).every(number);
 const crmSummary = (v: unknown) => object(v) && typeof v.available === 'boolean' && day(v.day) && optional(v.message,text) && optional(v.calls,calls) && optional(v.leads,leads) && optional(v.pipelines,x => list(x,pipeline));
 const crmPerformance = (v: unknown) => object(v) && typeof v.available === 'boolean' && object(v.period) && day(v.period.start) && day(v.period.end) && optional(v.message,text) && optional(v.calls,calls) && optional(v.leads,leads) && optional(v.employee, x => object(x) && number(x.id) && text(x.name));
+const count = (v: unknown) => number(v) && Number.isInteger(v) && (v as number) >= 0;
+const counts = (v: unknown) => object(v) && Object.values(v).every(count);
+const amounts = (v: unknown) => object(v) && Object.values(v).every(x => text(x) && /^-?\d+(?:\.\d+)?$/.test(x as string));
+const contracts = (v: unknown) => object(v) && count(v.count) && amounts(v.revenue) && count(v.missing_amount) && list(v.sources, x => object(x) && text(x.name) && count(x.count) && amounts(x.revenue) && count(x.missing_amount));
+const statistics = (v: unknown) => {
+  if (!object(v) || typeof v.available !== 'boolean' || !object(v.period) || !day(v.period.start) || !day(v.period.end)) return false;
+  if (!v.available) return optional(v.message,text);
+  return text(v.generated_at) && Number.isFinite(Date.parse(v.generated_at)) && v.timezone === 'Europe/Moscow'
+    && nullable(v.calls, x => object(x) && typeof x.configured === 'boolean' && ['total','outbound','answered','missed','incoming','incoming_answered','incoming_missed','long_calls','duration_seconds','average_seconds','unique_numbers'].every(k => count(x[k])))
+    && nullable(v.leads, x => object(x) && count(x.processed) && counts(x.stages) && typeof x.stage_labels_live === 'boolean')
+    && nullable(v.contracts,contracts) && object(v.workload)
+    && nullable(v.workload.leads,x => object(x) && count(x.total) && count(x.unprocessed) && counts(x.stages))
+    && nullable(v.workload.deals,x => object(x) && count(x.total) && text(x.category_id) && counts(x.stages))
+    && nullable(v.workload.tasks,x => object(x) && count(x.due_today) && count(x.overdue) && list(x.items, t => object(t) && text(t.id) && text(t.title) && text(t.deadline) && Number.isFinite(Date.parse(t.deadline)) && url(t.url)))
+    && list(v.daily,x => object(x) && day(x.day) && ['outbound','answered','processed'].every(k => nullable(x[k],count)))
+    && object(v.errors) && Object.values(v.errors).every(text)
+    && optional(v.employee,x => object(x) && count(x.id) && text(x.name));
+};
 const dialerStage = (v: unknown) => object(v) && text(v.id) && text(v.name);
 const dialerFilters = (v: unknown) => object(v) && list(v.lead,dialerStage) && object(v.deal) && list(v.deal['0'],dialerStage) && list(v.deal['2'],dialerStage);
 const dialerItem = (v: unknown) => object(v) && ['id','position','attempts_count'].every(k => number(v[k])) && ['session_id','entity_type','entity_id','client_name','phone','bitrix_url','status'].every(k => text(v[k])) && optional(v.stage_id,x => nullable(x,text)) && optional(v.stage_name,x => nullable(x,text)) && optional(v.source_name,x => nullable(x,text)) && optional(v.last_result,x => nullable(x,text)) && optional(v.last_call_id,x => nullable(x,text));
@@ -79,13 +97,14 @@ export function validateResponse(path: string, method: string, value: unknown): 
     else if (route === '/leads/dialer/config') valid = object(value) && typeof value.available === 'boolean' && text(value.message);
     else if (route === '/leads' || route === '/deals') valid = object(value) && list(value.items,workplaceLead) && list(value.stages,workplaceStage) && nullable(value.next, x => number(x) && (x as number) >= 0) && number(value.total);
     else if (/^\/leads\/\d+\/qualification$/.test(route)) valid = object(value) && choice(value.state,['not_qualified','waiting','ready']) && text(value.message) && list(value.deals, item => object(item) && text(item.id) && text(item.title) && url(item.url)) && (value.state !== 'ready' || (value.deals as unknown[]).length > 0);
-    else if (/^\/deals\/\d+$/.test(route)) valid = object(value) && workplaceLead(value.deal) && text(value.description) && workplaceSection(value.tasks,workplaceTask) && workplaceSection(value.comments,workplaceComment) && optional(value.stages, x => list(x,workplaceStage)) && optional(value.stage_editing_enabled, x => typeof x === 'boolean');
-    else if (/^\/leads\/\d+$/.test(route)) valid = object(value) && workplaceLead(value.lead) && text(value.description) && workplaceSection(value.tasks,workplaceTask) && workplaceSection(value.comments,workplaceComment) && optional(value.stages, x => list(x,workplaceStage)) && optional(value.stage_editing_enabled, x => typeof x === 'boolean');
+    else if (/^\/deals\/\d+$/.test(route)) valid = object(value) && workplaceLead(value.deal) && text(value.description) && workplaceSection(value.tasks,workplaceTask) && workplaceSection(value.comments,workplaceComment) && optional(value.stages, x => list(x,workplaceStage)) && optional(value.stage_editing_enabled, x => typeof x === 'boolean') && optional(value.qualification_enabled, x => typeof x === 'boolean');
+    else if (/^\/leads\/\d+$/.test(route)) valid = object(value) && workplaceLead(value.lead) && text(value.description) && workplaceSection(value.tasks,workplaceTask) && workplaceSection(value.comments,workplaceComment) && optional(value.stages, x => list(x,workplaceStage)) && optional(value.stage_editing_enabled, x => typeof x === 'boolean') && optional(value.qualification_enabled, x => typeof x === 'boolean');
     else if (route === '/employees') valid = list(value,employee);
     else if (route === '/plans') valid = list(value,plan);
     else if (route === '/requests') valid = list(value,request);
     else if (route === '/distributions') valid = list(value,notice);
     else if (route === '/crm/summary') valid = crmSummary(value);
+    else if (route === '/sales/statistics') valid = statistics(value);
     else if (route === '/crm/performance') valid = crmPerformance(value);
     else if (route === '/dialer/filters') valid = dialerFilters(value);
     else if (route === '/dialer/session') valid = value === null || dialerPayload(value);

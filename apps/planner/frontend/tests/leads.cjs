@@ -318,14 +318,14 @@ test('qualification: wait for Bitrix robots, then open the linked deal without a
   await page.getByRole('button',{name:/Клиент 42/}).click();
   const card=page.getByRole('region',{name:'Карточка лида'});
   await card.getByLabel('Новая стадия').selectOption('QUALIFIED');
-  const save=card.getByRole('button',{name:'Сохранить стадию',exact:true});
+  const save=card.getByRole('button',{name:'Подтвердить передачу в продажу',exact:true});
   assert.equal(await save.isDisabled(),true,'empty first name must block qualification');
   await card.getByLabel('Имя клиента').fill('Анна');
   await card.getByLabel('Телефон клиента').fill('+7');
   assert.equal(await save.isDisabled(),true,'incomplete phone must block qualification');
   await card.getByLabel('Телефон клиента').fill('+79991234567');
   await card.getByText('После перехода в «Качественный лид»',{exact:false}).waitFor();
-  await card.getByRole('button',{name:'Сохранить стадию',exact:true}).click();
+  await card.getByRole('button',{name:'Подтвердить передачу в продажу',exact:true}).click();
   const transition=card.getByRole('region',{name:'Переход в сделку'});
   await transition.getByRole('status').filter({hasText:'Сделка пока не найдена'}).waitFor();
   assert.equal(await transition.getByRole('button',{name:'Открыть в «Моих сделках»'}).count(),0);
@@ -360,4 +360,62 @@ test('qualification: a late lookup cannot open a deal for a different selected l
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   assert.equal(await page.getByRole('region',{name:'Переход в сделку'}).count(),0);
   assert.equal(await page.getByText('Старая сделка',{exact:true}).count(),0);
+}));
+
+
+test('qualification: dedicated handoff is available while other stage writes remain disabled',async()=>fixture(async(page,base)=>{
+ const choices=[{id:'NEW',name:'Не обработан',semantics:'P'},{id:'MISSED',name:'Недозвон',semantics:'P'},{id:'QUALITY',name:'Качественный лид',semantics:'P',qualifies_lead:true}];
+ let record={...lead('42'),first_name:'Иван',qualified:false},writes=0,fail=true;
+ await routes(page,base,(route,url)=>{
+  if(url.pathname.endsWith('/leads/42/stage')){
+   const body=route.request().postDataJSON();assert.equal(body.stage_id,'QUALITY');assert.deepEqual(body.qualification,{name:'Анна',phone:'+79991234567'});assert.equal(body.manager_id,undefined);writes++;
+   if(fail)return route.fulfill({status:422,json:{detail:'Битрикс не подтвердил переход. Проверьте обязательные поля.'}});
+   record={...record,stage_id:'QUALITY',stage_name:'Качественный лид',qualified:true};return route.fulfill({json:{record,changed:true}});
+  }
+  if(url.pathname.endsWith('/leads/42/qualification'))return route.fulfill({json:{state:'waiting',message:'Ждём роботов',deals:[]}});
+  if(url.pathname.endsWith('/leads/42'))return route.fulfill({json:{lead:record,description:'',tasks:{items:[],more:false},comments:{items:[],more:false},stages:choices,stage_editing_enabled:false,qualification_enabled:true}});
+  return route.fulfill({json:{items:[record],stages:choices,next:null,total:1}});
+ });
+ await page.getByRole('button',{name:/Клиент 42/}).click();const card=page.getByRole('region',{name:'Карточка лида'});
+ await card.getByRole('button',{name:'Передать в продажу',exact:true}).click();assert.equal(await card.getByLabel('Новая стадия').locator('option[value="MISSED"]').count(),1);assert.equal(await card.getByLabel('Новая стадия').locator('option[value="MISSED"]').evaluate(option=>option.disabled),true);
+ assert.equal(await card.getByLabel('Имя клиента').inputValue(),'Иван');assert.equal(await card.getByLabel('Телефон клиента').inputValue(),'+79990000000');
+ await card.getByLabel('Имя клиента').fill('Анна');await card.getByLabel('Телефон клиента').fill('+79991234567');
+ await card.getByRole('button',{name:'Подтвердить передачу в продажу',exact:true}).click();await card.getByRole('alert').waitFor();
+ assert.equal(await card.locator('.badge.lead-stage').innerText(),'Не обработан');assert.equal(await card.getByLabel('Имя клиента').inputValue(),'Анна');assert.equal(writes,1);
+ fail=false;await card.getByRole('button',{name:'Обновить карточку',exact:true}).click();await card.getByRole('button',{name:'Передать в продажу',exact:true}).click();
+ await card.getByLabel('Имя клиента').fill('Анна');await card.getByLabel('Телефон клиента').fill('+79991234567');
+ await card.getByRole('button',{name:'Подтвердить передачу в продажу',exact:true}).evaluate(b=>{b.click();b.click();});
+ await card.getByRole('region',{name:'Переход в сделку'}).getByText('Ждём роботов',{exact:true}).waitFor();assert.equal(writes,2);
+ assert.equal(await card.getByRole('button',{name:'Передать в продажу',exact:true}).count(),0);
+}));
+
+for(const kind of ['lead','deal'])test(`${kind}: full funnel stays visible and every ordinary stage sends only its stage change`,async()=>fixture(async(page,base)=>{
+ const names=kind==='lead'?['Не обработан','Недозвон','Неудобно говорить','Маленький долг/не подходит по ситуации','Работает с другой компанией']:['Не обработан','Приоритет','Недозвон','Неудобно говорить','Думает','Возражение','Условно качественные','Нет смысла звонить','Начал работать с другой компанией','Ушли в игнор','Возврат на первую линию','Прогрев на МФЦ','Ждём паспорт','Договор составлен, ждём подписания','Прогрев'];
+ const choices=names.map((name,i)=>({id:i?`STAGE_${i}`:'NEW',name,semantics:'P'}));
+ if(kind==='lead')choices.push({id:'QUALITY',name:'Качественный лид',semantics:'P',qualifies_lead:true});
+ const endpoint=kind==='lead'?'leads':'deals';let record={...lead('42'),title:'Тестовая карточка',qualified:false},writes=0;
+ await routes(page,base,(route,url)=>{
+  if(url.pathname.endsWith(`/${endpoint}/42/stage`)){
+   const body=route.request().postDataJSON();assert.equal(body.qualification,undefined);assert.equal(body.expected_stage_id,record.stage_id);const stage=choices.find(s=>s.id===body.stage_id);assert.ok(stage);writes++;
+   record={...record,stage_id:stage.id,stage_name:stage.name};return route.fulfill({json:{record,changed:true}});
+  }
+  if(url.pathname.endsWith(`/${endpoint}/42`))return route.fulfill({json:{[kind]:record,description:'',tasks:{items:[],more:false},comments:{items:[],more:false},stages:choices,stage_editing_enabled:true,qualification_enabled:kind==='lead'}});
+  return route.fulfill({json:{items:[record],stages:choices,next:null,total:1}});
+ });
+ if(kind==='deal')await page.getByRole('navigation',{name:'Разделы',exact:true}).getByRole('button',{name:'Мои сделки',exact:true}).click();
+ await page.getByRole('button',{name:kind==='lead'?/Клиент 42/:/Тестовая карточка/}).click();
+ const card=page.getByRole('region',{name:kind==='lead'?'Карточка лида':'Карточка сделки'});
+ const selector=card.getByLabel('Новая стадия');assert.deepEqual(await selector.locator('option').allTextContents(),choices.map(s=>s.name));
+ for(const stage of choices.slice(1).filter(s=>s.id!=='QUALITY')){
+  await selector.selectOption(stage.id);assert.equal(await card.getByLabel('Имя клиента').count(),0);
+  await card.getByRole('button',{name:'Сохранить стадию',exact:true}).click();
+  await page.waitForFunction(name=>document.querySelector('.lead-detail .badge.lead-stage')?.textContent===name,stage.name);
+  assert.equal(await selector.inputValue(),stage.id);
+ }
+ assert.equal(writes,names.length-1);
+ if(kind==='lead'){
+  await card.getByRole('button',{name:'Передать в продажу',exact:true}).click();await card.getByLabel('Имя клиента').waitFor();
+  await selector.selectOption('STAGE_1');assert.equal(await card.getByLabel('Имя клиента').count(),0);
+  assert.deepEqual(await selector.locator('option').allTextContents(),choices.map(s=>s.name));
+ }
 }));

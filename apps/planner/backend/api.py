@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 CRM_CACHE_SECONDS = 60
 _crm_cache: dict[tuple[int, str], tuple[float, dict]] = {}
 _performance_cache: dict[tuple[int, str, str], tuple[float, dict]] = {}
+_sales_statistics_cache: dict[tuple[int, str, str], tuple[float, dict]] = {}
 _web_identity_cache: dict[str, tuple[float, dict]] = {}
 WEB_IDENTITY_CACHE_SECONDS = 15
 TELEGRAM_SESSION_COOKIE = "planner_telegram_session"
@@ -465,6 +466,24 @@ def create_app() -> FastAPI:
         result["employee"] = {"id": employee["id"], "name": employee["name"]}
         _cache_put(_performance_cache, key, result, CRM_CACHE_SECONDS)
         return result
+
+    @app.get("/api/sales/statistics")
+    async def sales_statistics(start: date, end: date, employee_id: int | None = None,
+                               refresh: bool = False, user=Depends(actor)):
+        employee = store.employee(user, employee_id)
+        if start > end or (end-start).days > 366 or end > date.fromisoformat(today()):
+            raise HTTPException(400, "Выберите прошедший или текущий период не больше 367 дней.")
+        if not employee.get("bitrix_id"):
+            return {"available": False, "period": {"start": start.isoformat(), "end": end.isoformat()},
+                    "message": "Сотрудник не привязан к Битрикс24."}
+        key = (int(employee["bitrix_id"]), start.isoformat(), end.isoformat())
+        result = None if refresh else _cache_get(_sales_statistics_cache, key, CRM_CACHE_SECONDS)
+        if result is None:
+            from .sales_statistics import SalesStatistics
+            result = await SalesStatistics().collect(key[0], start, end)
+            if result["available"] and not result["errors"]:
+                _cache_put(_sales_statistics_cache, key, result, CRM_CACHE_SECONDS)
+        return {**result, "employee": {"id": employee["id"], "name": employee["name"]}}
 
     def dialer_actor_id(user):
         value = user.get("telegram_id")

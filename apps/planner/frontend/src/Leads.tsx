@@ -13,7 +13,7 @@ export interface LeadList {
 }
 type Section<T> = { items: T[]; more: boolean; error?: string };
 export interface LeadDetail {
-  lead: Lead; description: string; stages?: CrmStage[]; stage_editing_enabled?: boolean;
+  lead: Lead; description: string; stages?: CrmStage[]; stage_editing_enabled?: boolean; qualification_enabled?: boolean;
   comments: Section<{ id: string; text: string; created_at: string; author_id: string }>;
   tasks: Section<{ id: string; title: string; status: string; deadline: string; url: string }>;
 }
@@ -52,7 +52,7 @@ export function CrmCard({ client, id, kind = 'lead', onQueue, onStageChanged, on
     {kind === 'deal' && <p>Сумма: <strong>{lead.amount || '0'} {lead.currency || 'RUB'}</strong></p>}
     {onQueue && <div className="actions"><button onClick={() => onQueue({ kind, items: [lead] })}>В очередь обзвона</button></div>}
     <a className="lead-crm-link" href={lead.url} target="_blank" rel="noreferrer">Открыть {w.label} в Битрикс24 →</a>
-    <StageEditor client={client} kind={kind} record={lead} stages={detail.stages || []} enabled={!!detail.stage_editing_enabled} onRefresh={() => retry(v => v + 1)} onApplied={record => { setDetail(value => value ? { ...value, lead: record } : value); onStageChanged?.(record); }}/>
+    <StageEditor client={client} kind={kind} record={lead} stages={detail.stages || []} enabled={!!detail.stage_editing_enabled} qualificationEnabled={!!detail.qualification_enabled} onRefresh={() => retry(v => v + 1)} onApplied={record => { setDetail(value => value ? { ...value, lead: record } : value); onStageChanged?.(record); }}/>
     {kind === 'lead' && lead.qualified && <QualificationPanel key={lead.id} client={client} leadId={lead.id} onOpenDeal={onOpenDeal}/>}
     {detail.description && <div className="lead-description"><h3>Описание</h3><p>{detail.description}</p></div>}
     <section className="lead-section"><h3>Открытые задачи Битрикса</h3>

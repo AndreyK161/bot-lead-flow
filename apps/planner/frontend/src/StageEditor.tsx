@@ -3,8 +3,8 @@ import type { Client } from './types';
 import type { Lead, EntityKind } from './Leads';
 
 export interface CrmStage { id: string; name: string; semantics: string; qualifies_lead?: boolean }
-export default function StageEditor({ client, kind, record, stages, enabled, onApplied, onRefresh }: {
-  client: Client; kind: EntityKind; record: Lead; stages: CrmStage[]; enabled: boolean;
+export default function StageEditor({ client, kind, record, stages, enabled, qualificationEnabled = false, onApplied, onRefresh }: {
+  client: Client; kind: EntityKind; record: Lead; stages: CrmStage[]; enabled: boolean; qualificationEnabled?: boolean;
   onApplied: (record: Lead) => void; onRefresh: () => void;
 }) {
   const [target, setTarget] = useState(record.stage_id);
@@ -17,11 +17,14 @@ export default function StageEditor({ client, kind, record, stages, enabled, onA
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useEffect(() => { setTarget(record.stage_id); }, [record.stage_id]);
+  const qualityStages = kind === 'lead' ? stages.filter(stage => stage.qualifies_lead || stage.name.replace(/\s+/g, ' ').trim().toLocaleLowerCase('ru') === 'качественный лид') : [];
+  const qualityStage = qualityStages.length === 1 ? qualityStages[0] : undefined;
+  const handoffEnabled = !!qualityStage && (enabled || qualificationEnabled);
   const selectedStage = stages.find(stage => stage.id === target);
-  const qualifying = kind === 'lead' && (selectedStage?.qualifies_lead || selectedStage?.name.trim().toLocaleLowerCase('ru') === 'качественный лид');
+  const qualifying = kind === 'lead' && selectedStage?.id === qualityStage?.id && !!qualityStage;
   const validQualification = !!name.trim() && /^\+?[0-9() .-]+$/.test(phone.trim()) && phone.replace(/\D/g, '').length >= 7 && phone.replace(/\D/g, '').length <= 15;
   async function save() {
-    if (!enabled || running.current || target === record.stage_id || error || (qualifying && !validQualification)) return;
+    if ((!enabled && !(qualifying && handoffEnabled)) || running.current || target === record.stage_id || error || (qualifying && !validQualification)) return;
     running.current = true; setBusy(true); setError(''); setSaved('');
     try {
       const value = await client<{ record: Lead; changed: boolean }>(`/${kind === 'lead' ? 'leads' : 'deals'}/${record.id}/stage`, 'POST', {
@@ -32,13 +35,15 @@ export default function StageEditor({ client, kind, record, stages, enabled, onA
     } catch (reason) { if (alive.current) setError((reason as Error).message); }
     finally { running.current = false; if (alive.current) setBusy(false); }
   }
-  if (!enabled) return <p className="notice">Изменение стадий в приложении пока не включено. Можно перейти в карточку Битрикс24.</p>;
+  if (!enabled && !handoffEnabled) return <p className="notice">Изменение стадий в приложении пока не включено. Можно перейти в карточку Битрикс24.</p>;
   const finalStage = selectedStage?.semantics;
   return <section className="crm-stage-editor" aria-label="Изменение стадии">
-    <h3>Изменить стадию</h3>
+    <h3>{enabled ? 'Изменить стадию' : 'Передача в продажу'}</h3>
+    {handoffEnabled && !record.qualified && target !== qualityStage?.id && <div className="actions"><button disabled={busy || !!error} onClick={() => { setTarget(qualityStage!.id); setSaved(''); }}>Передать в продажу</button></div>}
+    {!enabled && <p className="muted">Сейчас включена только передача в «Качественный лид». Остальные стадии показаны в списке, но их изменение выключено в настройках приложения.</p>}
     <label>Новая стадия<select value={target} disabled={busy || !!error} onChange={e => { setTarget(e.target.value); setSaved(''); }}>
       {!stages.some(stage => stage.id === record.stage_id) && <option value={record.stage_id}>{record.stage_name}</option>}
-      {stages.map(stage => <option value={stage.id} key={stage.id} disabled={kind === 'lead' && !!record.qualified && stage.id !== record.stage_id && (stage.qualifies_lead || stage.name.trim().toLocaleLowerCase('ru') === 'качественный лид')}>{stage.name}</option>)}
+      {stages.map(stage => <option value={stage.id} key={stage.id} disabled={(!enabled && stage.id !== record.stage_id && stage.id !== qualityStage?.id) || (kind === 'lead' && !!record.qualified && stage.id !== record.stage_id && qualityStages.some(quality => quality.id === stage.id))}>{stage.name}</option>)}
     </select></label>
     {qualifying && <p className="notice">После перехода в «Качественный лид» сделку создадут роботы Битрикса. Здесь появится ссылка, когда она будет найдена.</p>}
     {qualifying && <fieldset disabled={busy || !!error}>
@@ -50,7 +55,7 @@ export default function StageEditor({ client, kind, record, stages, enabled, onA
     </fieldset>}
     <p className="muted">Переход может запустить настроенных в Битриксе роботов.</p>
     {target !== record.stage_id && ['S', 'F'].includes(finalStage || '') && <p className="notice">Эта стадия завершает обработку клиента. Проверьте выбор перед сохранением.</p>}
-    <div className="actions"><button disabled={busy || !!error || (qualifying && !validQualification) || target === record.stage_id || !stages.some(stage => stage.id === target)} onClick={() => void save()}>{busy ? 'Сохраняем стадию…' : 'Сохранить стадию'}</button><button className="secondary" disabled={busy} onClick={onRefresh}>Обновить карточку</button></div>
+    <div className="actions"><button disabled={busy || !!error || (qualifying && !validQualification) || target === record.stage_id || !stages.some(stage => stage.id === target)} onClick={() => void save()}>{busy ? 'Сохраняем стадию…' : qualifying ? 'Подтвердить передачу в продажу' : 'Сохранить стадию'}</button><button className="secondary" disabled={busy} onClick={onRefresh}>Обновить карточку</button></div>
     {error && <p className="error" role="alert">{error}</p>}
     {saved && <p className="notice" role="status">{saved}</p>}
   </section>;

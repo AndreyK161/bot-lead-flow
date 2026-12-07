@@ -137,6 +137,8 @@ class LeadWorkplace:
             if stage_id not in {stage["id"] for stage in stages}:
                 raise DomainError("Эта стадия отсутствует в текущей воронке. Обновите карточку.", 422)
             qualifying = self.entity_type == "lead" and any(stage["id"] == stage_id and qualification_stage(stage["name"]) for stage in stages)
+            if qualifying and sum(qualification_stage(stage["name"]) for stage in stages) != 1:
+                raise DomainError("В Битриксе несколько стадий «Качественный лид». Уточните настройку воронки перед переходом.", 409)
             if qualification is not None and not qualifying:
                 raise DomainError("Поля квалификации допустимы только для стадии «Качественный лид».", 422)
             field = self.stage_field()
@@ -146,7 +148,8 @@ class LeadWorkplace:
                 return {"record": self.lead(await self.expand(row), stages), "changed": False}
             if actual != expected_stage_id or (expected_updated_at and str(row.get("DATE_MODIFY") or "") != expected_updated_at):
                 raise DomainError("Карточка уже изменилась в Битриксе. Обновите её перед сменой стадии.", 409)
-            if not getattr(get_settings(), "planner_crm_stage_validation_confirmed", False):
+            if not (getattr(get_settings(), "planner_crm_stage_validation_confirmed", False)
+                    or (qualifying and getattr(get_settings(), "planner_lead_qualification_enabled", False))):
                 raise DomainError("Смена стадий пока не включена: администратор должен проверить обязательные поля Битрикса.", 409)
             fields = {field: stage_id}
             if qualifying:
@@ -216,7 +219,11 @@ class LeadWorkplace:
         row = await self.expand(row)
         stages = await self.stages()
         result = {self.entity_type: self.lead(row, stages), "description": plain(row.get("COMMENTS")),
-                  "stages": stages, "stage_editing_enabled": bool(getattr(get_settings(), "planner_crm_stage_validation_confirmed", False))}
+                  "stages": stages, "stage_editing_enabled": bool(getattr(get_settings(), "planner_crm_stage_validation_confirmed", False)),
+                  "qualification_enabled": self.entity_type == "lead" and bool(
+                      getattr(get_settings(), "planner_crm_stage_validation_confirmed", False)
+                      or getattr(get_settings(), "planner_lead_qualification_enabled", False))
+                      and sum(qualification_stage(stage["name"]) for stage in stages) == 1}
 
         async def comments():
             payload = await self.client._call_payload("crm.timeline.comment.list", {

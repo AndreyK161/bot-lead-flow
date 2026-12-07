@@ -3,11 +3,11 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import { hasTelegramCookieSession, hasWebSession, isTelegramSession, telegramLoginConfig, webLogin } from './api';
 import './style.css';
+import { initializeTheme } from './theme';
 
 const webapp = window.Telegram?.WebApp;
-function applyTheme() { document.documentElement.dataset.theme = webapp?.colorScheme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'); }
-applyTheme();
-webapp?.ready(); webapp?.expand(); webapp?.onEvent('themeChanged', applyTheme);
+initializeTheme();
+webapp?.ready(); webapp?.expand();
 
 function WebLogin() {
   const [email, setEmail] = useState('');

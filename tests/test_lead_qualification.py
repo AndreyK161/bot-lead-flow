@@ -106,3 +106,67 @@ class LeadQualificationTests(unittest.IsolatedAsyncioTestCase):
         from apps.planner.backend.models import StageChangeInput
         with self.assertRaises(ValidationError):
             StageChangeInput(stage_id="CUSTOM_42", expected_stage_id="NEW", qualification={"name": "Иван", "phone": "+79990000000", "UF_CRM_1769504290": "999"})
+
+    async def test_handoff_can_be_enabled_without_unlocking_other_stage_changes(self):
+        settings=SimpleNamespace(bitrix_webhook_url="https://crm.example/rest/1/secret/",
+            track_deal_category_id="0", planner_crm_stage_validation_confirmed=False,
+            planner_lead_qualification_enabled=True)
+        with patch("apps.planner.backend.leads.get_settings",return_value=settings):
+            self.client._call.side_effect=[self.row("NEW"),self.row("NEW"),self.row()]
+            result=await self.service.move_stage(110,42,"CUSTOM_42","NEW",qualification={"name":"Иван","phone":"+79990000000"})
+            self.assertTrue(result["record"]["qualified"])
+            self.client._call.side_effect=None
+            self.client._call.return_value=self.row()
+            with self.assertRaises(DomainError) as error:
+                await self.service.move_stage(110,42,"NEW","CUSTOM_42")
+            self.assertEqual(error.exception.status,409)
+            self.assertEqual(self.client.update_lead.await_count,1)
+            detail=await self.service.detail(110,42)
+            self.assertTrue(detail["qualification_enabled"])
+            self.assertFalse(detail["stage_editing_enabled"])
+
+    async def test_handoff_disabled_until_explicitly_enabled(self):
+        self.client._call.return_value=self.row("NEW")
+        with patch("apps.planner.backend.leads.get_settings",return_value=SimpleNamespace(
+            bitrix_webhook_url="https://crm.example/rest/1/secret/", planner_crm_stage_validation_confirmed=False)):
+            with self.assertRaises(DomainError) as error:
+                await self.service.move_stage(110,42,"CUSTOM_42","NEW",qualification={"name":"Иван","phone":"+79990000000"})
+        self.assertEqual(error.exception.status,409)
+        self.client.update_lead.assert_not_awaited()
+
+    async def test_ambiguous_quality_stages_do_not_start_robots(self):
+        self.client.get_lead_statuses.return_value=self.stages+[{"STATUS_ID":"OTHER_QUALIFIED","NAME":"  Качественный   лид  "}]
+        self.client._call.return_value=self.row("NEW")
+        with self.assertRaises(DomainError) as error:
+            await self.service.move_stage(110,42,"CUSTOM_42","NEW",qualification={"name":"Иван","phone":"+79990000000"})
+        self.assertEqual(error.exception.status,409)
+        self.client.update_lead.assert_not_awaited()
+
+    async def test_reassigned_lead_cannot_be_handed_off_from_stale_card(self):
+        self.client._call.side_effect=[self.row("NEW"),self.row("NEW",ASSIGNED_BY_ID="999")]
+        with self.assertRaises(DomainError):
+            await self.service.move_stage(110,42,"CUSTOM_42","NEW",qualification={"name":"Иван","phone":"+79990000000"})
+        self.client.update_lead.assert_not_awaited()
+
+    async def test_full_stage_changes_still_work_without_qualification_fields(self):
+        from apps.planner.backend.leads import DealWorkplace
+        names=['Недозвон','Неудобно говорить','Маленький долг/не подходит по ситуации',
+            'Работает с другой компанией','Приоритет','Думает','Возражение','Ушли в игнор',
+            'Возврат на первую линию','Ждём паспорт','Договор составлен, ждём подписания','Прогрев']
+        choices=[{'STATUS_ID':'NEW','NAME':'Не обработан'}]+[
+            {'STATUS_ID':f'STAGE_{i}','NAME':name} for i,name in enumerate(names)]
+        self.client.get_lead_statuses.return_value=choices
+        self.client.get_deal_stages=AsyncMock(return_value=choices)
+        self.client.update_deal=AsyncMock()
+        for service in (self.service,DealWorkplace(self.client)):
+            for stage in choices[1:]:
+                with self.subTest(kind=service.entity_type,stage=stage['NAME']):
+                    current=self.row('NEW',CATEGORY_ID='0',STAGE_ID='NEW',CONTACT_ID='0')
+                    field=service.stage_field()
+                    updated={**current,field:stage['STATUS_ID']}
+                    self.client._call.side_effect=[current,current,updated]
+                    result=await service.move_stage(110,42,stage['STATUS_ID'],'NEW')
+                    self.assertTrue(result['changed'])
+                    self.assertEqual(result['record']['stage_id'],stage['STATUS_ID'])
+                    writer=self.client.update_lead if service.entity_type=='lead' else self.client.update_deal
+                    self.assertEqual(writer.call_args.args,(42,{field:stage['STATUS_ID']}))
