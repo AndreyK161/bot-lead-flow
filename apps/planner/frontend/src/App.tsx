@@ -7,8 +7,8 @@ import ThemeToggle from './ThemeToggle';
 import { api, isTelegramSession, webLogout } from './api';
 import type { Audit, Client, CrmPerformance, CrmSummary, DialerFilters, DialerPayload, Employee, GoalRequest, Me, Plan, Task } from './types';
 
-// Temporarily keep the unfinished day-planner screens out of the release menu.
-const legacyPlannerUi = import.meta.env.VITE_LEGACY_PLANNER_UI === 'true';
+// Day planning is part of the main workplace for both roles.
+const legacyPlannerUi = true;
 
 const kindName = { quantitative: 'План / факт', general: 'Задача', client: 'По клиенту', bitrix: 'Bitrix24' };
 const statusName = { todo: 'К выполнению', in_progress: 'В работе', done: 'Выполнена', moved: 'Перенесена', draft: 'Черновик', approved: 'Подтверждён', closed: 'День закрыт', pending: 'Ожидает решения', rejected: 'Отклонён', cancelled: 'Отменён' };
@@ -329,7 +329,7 @@ export default function App({ client = api, demo = false }: { client?: Client; d
   const elapsed = (t: Task) => t.actual_seconds + (t.timer_started ? Math.max(0, Math.floor((now + offset) / 1000) - t.timer_started) : 0);
   const pending = requests.filter(r => r.status === 'pending').length;
   const legacyTabs = supervisor ? [['home', 'Обзор отдела'], ['people', 'Сотрудники'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение'], ['plan', 'Планы'], ['results', 'Прогресс'], ['requests', 'Согласования'], ['history', 'История'], ['reports', 'Отчёты']] : [['home', 'Главная'], ['leads', 'Мои лиды'], ['deals', 'Мои сделки'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение'], ['profile', 'Мой профиль'], ['plan', 'Мой план'], ['tasks', 'Задачи'], ['results', 'Мои результаты'], ['history', 'История']];
-  const tabs = legacyPlannerUi ? legacyTabs : supervisor ? [['outreach', 'Сопровождение'], ['statistics', 'Статистика'], ['people', 'Сотрудники']] : [['leads', 'Мои лиды'], ['deals', 'Мои сделки'], ['calls', 'Обзвон'], ['outreach', 'Сопровождение'], ['statistics', 'Статистика']];
+  const tabs = [...legacyTabs, ['statistics', 'Статистика']];
 
   if (!me) return <div className="welcome"><div className="brand-mark"><Icon name="plan" size={32}/></div><p className="eyebrow">ОТДЕЛ ПРОДАЖ</p><h1>Хороший день<br/>начинается с плана.</h1><p>{loading ? 'Открываем ваше рабочее пространство…' : error}</p>{!loading && <div className="actions"><button onClick={() => window.location.reload()}>Попробовать снова</button>{!isTelegramSession() && <button className="secondary" onClick={() => void webLogout()}>Вернуться ко входу</button>}</div>}<span className="muted">Планы, задачи и результаты — в одном месте</span></div>;
 

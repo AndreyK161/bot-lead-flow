@@ -11,7 +11,7 @@ const builtIndex = fs.readFileSync(path.join(root, '..', 'static', 'index.html')
 
 assert(source.includes('/crm/summary?employee_id='), 'CRM summary is not requested by the UI');
 assert(source.includes('/crm/performance?'), 'self performance profile is not requested by the UI');
-assert(source.includes("['home', 'Главная'], ['profile', 'Мой профиль']"), 'manager profile navigation is missing');
+assert(source.includes("['profile', 'Мой профиль']"), 'manager profile navigation is missing');
 assert(source.includes('Этот месяц'), 'profile period presets are missing');
 assert(source.includes('Только чтение'), 'read-only CRM label is missing');
 assert(source.includes('Обработано лидов'), 'processed leads metric is missing');

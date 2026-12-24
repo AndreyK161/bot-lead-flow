@@ -405,7 +405,7 @@ for(const kind of ['lead','deal'])test(`${kind}: full funnel stays visible and e
  if(kind==='deal')await page.getByRole('navigation',{name:'Разделы',exact:true}).getByRole('button',{name:'Мои сделки',exact:true}).click();
  await page.getByRole('button',{name:kind==='lead'?/Клиент 42/:/Тестовая карточка/}).click();
  const card=page.getByRole('region',{name:kind==='lead'?'Карточка лида':'Карточка сделки'});
- const selector=card.getByLabel('Новая стадия');assert.deepEqual(await selector.locator('option').allTextContents(),choices.map(s=>s.name));
+ const selector=card.getByLabel('Новая стадия');await selector.locator('option').nth(choices.length-1).waitFor({state:'attached'});assert.deepEqual(await selector.locator('option').allTextContents(),choices.map(s=>s.name));
  for(const stage of choices.slice(1).filter(s=>s.id!=='QUALITY')){
   await selector.selectOption(stage.id);assert.equal(await card.getByLabel('Имя клиента').count(),0);
   await card.getByRole('button',{name:'Сохранить стадию',exact:true}).click();
