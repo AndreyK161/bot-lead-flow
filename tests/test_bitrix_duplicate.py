@@ -9,7 +9,11 @@ from apps.bot.backend.bitrix_client import BitrixApiError, BitrixClient
 
 class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
     def client(self):
-        return BitrixClient(webhook_url='https://example.com/rest/1/test/')
+        client = BitrixClient(webhook_url='https://example.com/rest/1/test/')
+        client.get_leads_by_ids = AsyncMock(side_effect=lambda ids: [
+            {'ID': str(id), 'PHONE': [{'VALUE': '+79991234567'}]} for id in ids
+        ])
+        return client
 
     async def test_find_duplicate_lead_ids_skips_call_without_phones(self):
         client = self.client()
@@ -65,6 +69,7 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
     async def test_find_active_duplicate_lead_excludes_self_and_picks_latest(self):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['5', '9', '7'])
+        client.get_leads_by_ids = AsyncMock(return_value=[{'ID': id, 'PHONE': [{'VALUE': '+79991234567'}]} for id in ['5', '9']])
         client.get_active_lead_ids = AsyncMock(return_value=['5', '9'])
         result = await client.find_active_duplicate_lead(['+79991234567'], exclude_lead_id='7')
         (queried,), _ = client.get_active_lead_ids.call_args
@@ -75,13 +80,13 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['9', '5', '7'])
         client.get_leads_by_ids = AsyncMock(return_value=[
-            {'ID': '9', 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
-            {'ID': '5', 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
-            {'ID': '7', 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '9', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '5', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '7', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
         ])
         client.get_lead_statuses = AsyncMock(return_value=[
-            {'STATUS_ID': 'IN_PROCESS', 'NAME': 'В работе'},
-            {'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'IN_PROCESS', 'NAME': 'В работе'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
         ])
 
         result = await client.find_duplicate_origin_lead(
@@ -94,10 +99,10 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['5'])
         client.get_leads_by_ids = AsyncMock(return_value=[
-            {'ID': '5', 'STATUS_ID': 'CONVERTED', 'STATUS_SEMANTIC_ID': 'S'},
+            {'ID': '5', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'CONVERTED', 'STATUS_SEMANTIC_ID': 'S'},
         ])
         client.get_lead_statuses = AsyncMock(return_value=[
-            {'STATUS_ID': 'CONVERTED', 'NAME': 'Качественный лид'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'CONVERTED', 'NAME': 'Качественный лид'},
         ])
 
         result = await client.find_duplicate_origin_lead(['+79991234567'])
@@ -108,8 +113,8 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['9', '5'])
         client.get_leads_by_ids = AsyncMock(return_value=[
-            {'ID': '9', 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
-            {'ID': '5', 'STATUS_ID': 'CONVERTED', 'STATUS_SEMANTIC_ID': 'S'},
+            {'ID': '9', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'IN_PROCESS', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '5', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'CONVERTED', 'STATUS_SEMANTIC_ID': 'S'},
         ])
         client.get_lead_statuses = AsyncMock(return_value=[])
 
@@ -121,12 +126,12 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['5', '7'])
         client.get_leads_by_ids = AsyncMock(return_value=[
-            {'ID': '5', 'STATUS_ID': 'JUNK', 'STATUS_SEMANTIC_ID': 'F'},
-            {'ID': '7', 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '5', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'JUNK', 'STATUS_SEMANTIC_ID': 'F'},
+            {'ID': '7', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
         ])
         client.get_lead_statuses = AsyncMock(return_value=[
-            {'STATUS_ID': 'JUNK', 'NAME': 'Некачественный лид'},
-            {'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'JUNK', 'NAME': 'Некачественный лид'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
         ])
 
         result = await client.find_duplicate_origin_lead(['+79991234567'])
@@ -137,11 +142,11 @@ class DuplicateLeadTests(unittest.IsolatedAsyncioTestCase):
         client = self.client()
         client.find_duplicate_lead_ids = AsyncMock(return_value=['9', '7'])
         client.get_leads_by_ids = AsyncMock(return_value=[
-            {'ID': '9', 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
-            {'ID': '7', 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '9', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
+            {'ID': '7', 'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'STATUS_SEMANTIC_ID': 'P'},
         ])
         client.get_lead_statuses = AsyncMock(return_value=[
-            {'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
+            {'PHONE': [{'VALUE': '+79991234567'}], 'STATUS_ID': 'UC_DUP', 'NAME': 'Дубль'},
         ])
 
         result = await client.find_duplicate_origin_lead(['+79991234567'])
@@ -261,7 +266,11 @@ class PlusSevenVsEightIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, '111')
 
     def client(self):
-        return BitrixClient(webhook_url='https://example.com/rest/1/test/')
+        client = BitrixClient(webhook_url='https://example.com/rest/1/test/')
+        client.get_leads_by_ids = AsyncMock(side_effect=lambda ids: [
+            {'ID': str(id), 'PHONE': [{'VALUE': '+79991234567'}]} for id in ids
+        ])
+        return client
 
 
 if __name__ == '__main__':

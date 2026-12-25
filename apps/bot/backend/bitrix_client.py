@@ -861,7 +861,9 @@ class BitrixClient:
         candidates.update(str(c) for c in (extra_candidate_ids or []))
         if exclude_lead_id is not None:
             candidates.discard(str(exclude_lead_id))
-        active = await self.get_active_lead_ids(list(candidates))
+        verified = await self.get_leads_by_ids(list(candidates))
+        verified_ids = [str(item["ID"]) for item in verified if _lead_has_duplicate_phone(item, phones)]
+        active = await self.get_active_lead_ids(verified_ids)
         return str(max(int(c) for c in active)) if active else None
 
     async def find_duplicate_origin_lead(
@@ -886,6 +888,7 @@ class BitrixClient:
             return None
 
         leads = await self.get_leads_by_ids(list(candidates))
+        leads = [item for item in leads if _lead_has_duplicate_phone(item, phones)]
         statuses = await self.get_lead_statuses()
         duplicate_status_ids = {
             str(item.get("STATUS_ID") or "")
@@ -962,3 +965,25 @@ class BitrixApiError(RuntimeError):
 
 class BitrixTransportError(BitrixApiError):
     """A retryable network failure while contacting Bitrix."""
+
+
+# Full phone verification: the suffix cache and Bitrix return candidates only.
+def _canonical_duplicate_phone(value):
+    raw = str(value or "").strip()
+    digits = "".join(c for c in raw if c in "0123456789")
+    international = raw.startswith("+") or raw.startswith("00")
+    if raw.startswith("00"):
+        digits = digits[2:]
+    if not international:
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        elif len(digits) == 10:
+            digits = "7" + digits
+    return digits if 7 <= len(digits) <= 15 else ""
+
+
+def _lead_has_duplicate_phone(lead, phones):
+    wanted = {_canonical_duplicate_phone(p) for p in phones}
+    wanted.discard("")
+    return any(_canonical_duplicate_phone((p or {}).get("VALUE")) in wanted
+               for p in (lead.get("PHONE") or []))
